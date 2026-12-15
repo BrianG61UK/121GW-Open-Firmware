@@ -160,7 +160,7 @@ class UpdateEnd(unittest.TestCase):
 
     def test_own_bootloader_file_lost_end_answer_is_an_error(self):
         a = self.make('B-1.16', 'firmware', come_back=('firmware', 'F-1.37', 'B-1.16'), lose_end=True)
-        a._picks = {'bootloader': {'text': 'mine.bin', 'tag': None, 'data': DATA[0x500:], 'expect': None}}
+        a._picks = {'bootloader': {'text': 'B-1.16', 'tag': None, 'data': DATA[0x500:], 'expect': 'B-1.16'}}   # the version given = the one before
         with self.assertRaises(transfer.NoEndAnswer):
             a._update_bootloader()
 

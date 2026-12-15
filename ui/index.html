@@ -495,6 +495,7 @@ footer .r { color: var(--ink-3); white-space: nowrap; }
     <p>The memory card is reached only while the meter is in desk mode.</p>
     <div class="page num">Ld-bt</div>
     <p><b style="color:var(--ink)">On the meter: SETUP to page Ld-bt.</b></p>
+    <p>Firmware F-1.33 or newer shows the page by itself for each card operation.</p>
     <ol><li>Meter on and connected to this program.</li><li>Press SETUP until the display shows SEt, hold SETUP until the long beep, then press SETUP until Ld-bt.</li><li>The Desk lamp lights; this page then lists the card.</li></ol>
   </div>
   <div class="stack" id="cardmain" hidden>
@@ -634,6 +635,7 @@ footer .r { color: var(--ink-3); white-space: nowrap; }
   <div class="eng"><span class="warn">Warning</span> <span id="ic-title"></span></div>
   <div class="warntext" id="ic-text"></div>
   <p>Type <b class="num yel" id="ic-word"></b> to install it anyway.</p>
+  <p id="ic-verrow" hidden>Version of this bootloader (as its build prints it, for example B-1.18): <input id="ic-ver" class="num" spellcheck="false" autocomplete="off" aria-label="bootloader version" placeholder="B-1.18" style="width:8em"></p>
   <input id="ic-input" class="num" spellcheck="false" autocomplete="off" aria-label="type the word to confirm">
   <div class="btns" style="margin-top:0;justify-content:flex-end"><button id="ic-cancel">Cancel</button><button id="ic-ok" class="pri" disabled>Install</button></div>
 </div></div>
@@ -752,6 +754,7 @@ function seg(el, value) { [...el.querySelectorAll('button')].forEach(b => b.clas
 let prevDesk = false, state = null, view = 'live', since = null, trend = [], trendKey = null;
 const connected = () => !!state && state.link && state.link.state === 'connected';
 const desk = () => !!state && state.desk === true;
+const cardOpen = () => desk() || (connected() && !!state && state.meter_api === true);   // F-1.33 on: page Ld shown by the program
 
 // ---------------------------------------------------------------- views and keyboard
 const VIEWS = ['live', 'scope', 'log', 'card', 'meter', 'msettings', 'prefs'];
@@ -759,7 +762,7 @@ function setView(v) {
   view = v;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
   document.querySelectorAll('.view').forEach(s => s.classList.toggle('on', s.id === 'v-' + v));
-  if (v === 'card' && desk()) { cardSig = ''; send('card_refresh').catch(fail); }
+  if (v === 'card' && cardOpen()) { cardSig = ''; send('card_refresh').catch(fail); }
   if (v === 'msettings') readSettings();
   fitZoom(); render();
 }
@@ -1220,7 +1223,7 @@ function drawFormat(C) {
 
 function drawCard(C, now) {
   drawFormat(C);
-  const on = desk();
+  const on = cardOpen();
   $('deskinfo').hidden = on; $('cardmain').hidden = !on;
   if (!on) return;
   C = C || {};
@@ -1393,21 +1396,27 @@ $('rl-kind').onclick = e => { const b = e.target.closest('button'); if (b) { rlK
 function askInstall(choice) {                           // choice: {kind, tag} or {kind, staged: true}
   return send('install_plan', choice).then(j => {
     const p = j.plan;
-    if (p.refusal) { say('not installed: ' + p.refusal, true); note('refused: ' + p.refusal); return; }
+    const needVer = p.custom && p.kind === 'bootloader';  // an own bootloader file: its version goes into the mark
+    if (p.refusal && !(needVer && !choice.bl_version)) { say('not installed: ' + p.refusal, true); note('refused: ' + p.refusal); return; }
     if (!p.needs_confirm) return go(choice, null);
     planNow = {choice, word: p.word};
     $('ic-title').textContent = 'Install ' + p.kind + ' ' + p.label + (p.custom ? ' (file of your own)' : p.relation === 'older' ? ' (older than the meter has)' : '');
     $('ic-text').textContent = p.warnings.join('\n\n');
     $('ic-word').textContent = p.word; $('ic-input').value = ''; $('ic-ok').disabled = true;
+    $('ic-verrow').hidden = !needVer; $('ic-ver').value = '';
     $('iconfirm').classList.add('show'); $('ic-input').focus();
   }).catch(fail);
 }
 const go = (choice, word) => send('install_chosen', Object.assign({}, choice, word ? {confirm: word} : {}))
   .then(() => say('installing ' + (choice.tag || 'the file') + ' …')).catch(fail);
-$('ic-input').oninput = () => { $('ic-ok').disabled = !planNow || $('ic-input').value !== planNow.word; };
+const verOk = () => $('ic-verrow').hidden || (/^B-[0-9]\.[0-9][0-9]$/.test($('ic-ver').value.trim()) && $('ic-ver').value.trim() !== 'B-0.00');  // B-0.00 never as a mark
+$('ic-input').oninput = $('ic-ver').oninput = () => { $('ic-ok').disabled = !planNow || $('ic-input').value !== planNow.word || !verOk(); };
 $('ic-input').onkeydown = e => { if (e.key === 'Escape') $('ic-cancel').click(); else if (e.key === 'Enter' && !$('ic-ok').disabled) $('ic-ok').click(); };
 $('ic-cancel').onclick = () => { planNow = null; $('iconfirm').classList.remove('show'); };
-$('ic-ok').onclick = () => { const p = planNow; planNow = null; $('iconfirm').classList.remove('show'); if (p) go(p.choice, p.word); };
+$('ic-ok').onclick = () => {
+  const p = planNow; planNow = null; $('iconfirm').classList.remove('show');
+  if (p) go($('ic-verrow').hidden ? p.choice : Object.assign({}, p.choice, {bl_version: $('ic-ver').value.trim()}), p.word);
+};
 // a file of your own: chosen with the button or dropped on the box
 const showFile = () => { const f = $('f-file').files[0]; setText($('f-name'), f ? f.name + ' · ' + grp(f.size) + ' B' : 'Drop a .bin here or choose one. The program sees whether it is firmware or a bootloader and refuses anything else.'); };
 $('f-file').onchange = showFile;
@@ -1704,7 +1713,7 @@ async function poll() {
   if ((S.trend || []).length) since = S.trend[S.trend.length - 1][0];
   if (trend.length > 6000) trend = trend.slice(-6000);
   const dk = desk();
-  if (dk && !prevDesk && view === 'card') { cardSig = ''; send('card_refresh').catch(fail); }
+  if (dk && !prevDesk && view === 'card' && !state.meter_api) { cardSig = ''; send('card_refresh').catch(fail); }
   if (dk && !prevDesk && view === 'msettings') readSettings();     // page Ld just shown: fresh settings (issue 37)
   prevDesk = dk;
   render();

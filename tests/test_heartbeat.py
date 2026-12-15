@@ -59,6 +59,17 @@ class Heartbeat(AppCase):
         self.assertEqual(self.connects, ['AA:BB:CC:DD:EE:FF'])
         self.assertEqual(self.app.hb['dead'], 1)
         self.assertTrue(any('did not answer' in t for _, t in self.app.events))
+        # P7: 0xFD goes out before the reconnect (frees a meter with F-1.31 .. F-1.40 stuck after a second 0xA8)
+        self.assertEqual(self.raw[-1], b'\xFD')
+
+    def test_no_goodbye_byte_on_page_ld_or_in_the_bootloader(self):
+        for desk, mode in ((True, 'firmware'), (False, 'bootloader')):
+            self.app.desk, self.app.mode = desk, mode
+            self.app._alive = (time.time() - 60, self.app.link.rx_bytes)
+            self.meter.echo_keys = False
+            self.app._hb_step(time.time())
+            self.assertNotIn(b'\xFD', self.raw, (desk, mode))
+        self.assertEqual(self.connects, [])
 
     def test_a_silent_meter_that_answers_is_left_alone(self):
         self.app._alive = (time.time() - 60, self.app.link.rx_bytes)

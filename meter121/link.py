@@ -160,22 +160,76 @@ class MeterLink:
         self._task = None
         self.rx_bytes = 0                  # bytes received in this connection
         self.rx_dropped = 0                # of them skipped while resynchronising (frames.Reassembler)
+        self.plain_status = 0              # status frames of this connection that came plain (not in link 2 blocks):
+                                           # the meter's link 2 is off while they come (app._l2_request, P7)
         self.l2 = frames.Link2()           # link 2 decoder (firmware F-1.31, IMP-62), in front of the Reassembler
-        self.l2_expected = False           # True once the companion asked for link 2 (app._link2_connect): only then
-                                           # do the bytes pass the decoder (hunting holds up to 39 bytes back)
+        self._l2_part = None               # timer that marks a partial block stale after L2_QUIET (E1h)
+        self.last_rx = 0.0                 # time.monotonic() of the last notification (card.Client's early end, E1h)
+        self.l2_expected = False           # True while the bytes pass the decoder (hunting holds up to 39 bytes back):
+                                           # from each connection until app._ask_version finds plain answers, and from
+                                           # the companion's link 2 request (app._link2_connect) on
         self._l2_idle = None               # timer that releases held hunting bytes (L2_IDLE_FLUSH)
         self.stats = LinkStats()           # notification / write / disconnect statistics for the report
         self.pieces = collections.deque(maxlen=frames.DAMAGED_KEEP)   # damaged pieces of all connections (frames.Reassembler)
         self.reasm = frames.Reassembler(self.pieces)
 
+    def new_connection(self):
+        """Receive state of a new connection.  The meter can still send link 2 blocks, as nothing tells its firmware
+        that the last connection ended (ble/link2.s: only 0xFD, Bluetooth off / on, or 15 s without a byte off page Ld
+        end them; 2026-12-13 a meter kept them after the companion was stopped on page Ld).  So the decoder runs from
+        the start; app._ask_version takes it out when the meter answers plain."""
+        self.reasm = frames.Reassembler(self.pieces)
+        self.l2 = frames.Link2()
+        self.l2_expected = True
+        self.rx_bytes = self.rx_dropped = 0
+        self.last_rx = 0.0
+        self.plain_status = 0
+
+    @property
+    def l2_expected(self):
+        return self._l2_expected
+
+    @l2_expected.setter
+    def l2_expected(self, on):
+        """Switching the decoder in or out (app threads and the loop thread) ends a partial-block watch (E1h): the timer
+        is cancelled and the stale mark cleared on the event loop, the only writer of the decoder."""
+        on = bool(on)
+        if on == getattr(self, '_l2_expected', None):
+            return                                        # no switch: a running watch stays
+        self._l2_expected = on
+        loop = getattr(self, '_loop', None)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._l2_part_end)
+        else:
+            self._l2_part_end()
+
+    def _l2_part_end(self):
+        if self._l2_part is not None:
+            self._l2_part.cancel()
+            self._l2_part = None
+        self.l2.part_stale = False
+
+    def l2_damage(self):
+        """(damaged blocks so far: lost + partial, last_rx) for card.Client's early end (E1h); lost 0 while the decoder
+        is out (the bytes come plain, nothing is counted)."""
+        if not self._l2_expected:
+            return 0, self.last_rx
+        s = self.l2.stats
+        return s['lost'] + s['partial'], self.last_rx
+
     def _rx(self, chunk, t):
         """Bytes of one notification (event loop thread): through the link 2 decoder only while link 2 was asked for
-        (l2_expected), then the Reassembler; a decoder that hunts with bytes held lets them go after L2_IDLE_FLUSH."""
+        (l2_expected), then the Reassembler; a decoder that hunts with bytes held lets them go after L2_IDLE_FLUSH; a
+        locked decoder left with part of a block is watched for L2_QUIET (E1h)."""
+        self.last_rx = time.monotonic()                   # first (E1h): before the decoder can count a loss
         self.stats.notification(len(chunk))
         self.rx_bytes += len(chunk)
         if self._l2_idle is not None:
             self._l2_idle.cancel()
             self._l2_idle = None
+        if self._l2_part is not None:
+            self._l2_part.cancel()
+            self._l2_part = None
         if not self.l2_expected:
             self._deliver(chunk, t)                       # link 2 not asked for: every byte as it came
             return
@@ -186,6 +240,15 @@ class MeterLink:
         self._deliver(plain, t)
         if not l2.locked and l2.buf:
             self._l2_idle = self._loop.call_later(L2_IDLE_FLUSH, self._l2_flush, l2)
+        elif l2.locked and l2.buf and not l2.part_stale:
+            self._l2_part = self._loop.call_later(frames.L2_QUIET, self._l2_part_quiet, l2)
+
+    def _l2_part_quiet(self, l2):
+        """L2_QUIET without a notification while the locked decoder holds part of a block: bytes were lost (or the rest
+        is late); the decoder decides at the next bytes whether the part stays (frames.Link2.mark_partial)."""
+        self._l2_part = None
+        if l2 is self.l2 and self._l2_expected:
+            l2.mark_partial()
 
     def _l2_flush(self, l2):
         """No notification for L2_IDLE_FLUSH while the decoder hunts: what it holds is plain (a last answer, or the
@@ -198,6 +261,8 @@ class MeterLink:
         got = self.reasm.feed(plain)
         self.rx_dropped = self.reasm.dropped
         for kind, frame in got:
+            if kind == frames.STATUS:
+                self.plain_status += 1
             self.on_frame(kind, frame, t)
 
     def damaged(self):
@@ -369,10 +434,7 @@ class MeterLink:
             self.stats.advertised(rssi)                   # the advertisement's signal strength at discovery (dBm)
             self._set('connecting', name)
             gone = asyncio.Event()
-            self.reasm = frames.Reassembler(self.pieces)
-            self.l2 = frames.Link2()
-            self.l2_expected = False                      # a new connection: link 2 only when asked again
-            self.rx_bytes = self.rx_dropped = 0
+            self.new_connection()
 
             def on_notify(_h, chunk):
                 self._rx(bytes(chunk), time.time())

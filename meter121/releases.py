@@ -152,6 +152,8 @@ def parse_releases(rel):
             m = pattern.fullmatch(tag)
             if m:
                 v = tuple(int(x) for x in m.groups())
+                if kind == 'bootloader' and v == (0, 0, 0):     # bl-v0.0.0 would install the mark B-0.00: never offered
+                    break
                 out[kind].append({'version': v, 'tag': tag, 'text': text(v), 'published': str(r.get('published_at') or '')[:10]})
                 break
     for lst in out.values():
@@ -201,6 +203,19 @@ def version_of_bootloader(text):
     """(A, B, C) from the meter's 'B-A.BC', or None ('EEV' = EEVblog's bootloader)."""
     m = re.fullmatch(r'B-(\d)\.(\d)(\d)', text or '')
     return tuple(int(x) for x in m.groups()) if m else None
+
+
+def bootloader_mark(text):
+    """(A, B, C) for the bootloader mark from 'B-A.BC' (ASCII digits only), or None; also None for B-0.00, which as a
+    mark makes the meter report B-0.00 (2026-12-13)."""
+    m = re.fullmatch(r'B-([0-9])\.([0-9])([0-9])', text or '')
+    v = tuple(int(x) for x in m.groups()) if m else None
+    return None if v == (0, 0, 0) else v
+
+
+def mark_word(v):
+    """The version word of an update START for the mark (A, B, C)."""
+    return v[0] << 16 | v[1] << 8 | v[2]
 
 
 def bootloader_text(v):

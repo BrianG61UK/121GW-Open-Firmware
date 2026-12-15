@@ -48,6 +48,9 @@ L2_READ, L2_TEXT, L2_STATE = 1, 2, 3    # block types (H bits 7..6)
 L2_TEXT_MAX = 15                        # answer bytes in one TEXT block (payload: n, then up to 15 bytes)
 L2_TICK_S = 0.01002                     # the meter's TIM2 tick (ages and reading periods are counted in it)
 L2_LOSE = 3                             # bad blocks in a row: the decoder lets the bytes go to the Reassembler and hunts
+L2_QUIET = 0.5                          # s without a notification after which part of a block counts as damaged (E1h;
+                                        # the longest pause inside one card answer of the F-1.46 trace of 2026-12-15 was
+                                        # 0.451 s, design.md E1h)
 
 # GF(256) with the polynomial 0x11D, alpha = 2 (the firmware's l2_rs_feed): antilog / log tables
 _EXP, _LOG = [0] * 512, [0] * 256
@@ -323,12 +326,38 @@ class Link2:
         self.held = bytearray()           # bytes of the bad blocks in a row (go back to the Reassembler on unlock)
         self.seq = None
         self.state = None                 # (version, 7 settings bytes, 4 id bytes, period ticks, battery)
-        self.stats = {'blocks': 0, 'corrected': 0, 'lost': 0, 'stale': 0, 'readings': 0, 'meter_dropped': 0, 'locks': 0}
+        self.stats = {'blocks': 0, 'corrected': 0, 'lost': 0, 'stale': 0, 'readings': 0, 'meter_dropped': 0, 'locks': 0,
+                      'partial': 0}
         self._dropped = None
+        self.part_stale = False           # E1h: part of a block waited L2_QUIET (link.py); decided at the next 20 bytes
+        self._stale_len = 0               # how many bytes of buf are that old part
+
+    def mark_partial(self):
+        """L2_QUIET passed with part of a block held while locked (link.py, E1h): counted once in 'partial'; the next
+        bytes decide whether the part stays (it and they make the next block exactly) or is dropped."""
+        if not self.locked or not self.buf or self.part_stale:
+            return
+        self.part_stale, self._stale_len = True, len(self.buf)
+        self.stats['partial'] += 1
+
+    def _part_decide(self):
+        """With 20 bytes in buf after a stale part: keep the part only when the first window is an exact codeword of a
+        valid type whose sequence number follows the last block (the exact test alone when no block came since the
+        lock); otherwise drop the old bytes, the decoder stays locked and the new bytes are the next block."""
+        w = bytes(self.buf[:L2_LEN])
+        keep = self._exact(w) and (self.seq is None or (w[0] & 0x3F) == ((self.seq + 1) & 0x3F))
+        if not keep:
+            del self.buf[:self._stale_len]
+        self.part_stale, self._stale_len = False, 0
 
     def feed(self, chunk):
         self.buf += chunk
         plain, readings = bytearray(), []
+        if self.part_stale:
+            if not self.locked:
+                self.part_stale, self._stale_len = False, 0
+            elif len(self.buf) >= L2_LEN:
+                self._part_decide()
         while True:
             if not self.locked:
                 if len(self.buf) < 2 * L2_LEN:

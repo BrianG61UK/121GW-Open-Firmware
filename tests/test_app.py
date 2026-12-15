@@ -205,6 +205,25 @@ class Diag(AppCase):
         self.assertEqual(st['values'], list(range(100, 121)))
         self.assertIn('failed card sessions', st['text'])
 
+    def test_stall_values_by_version(self):
+        # F-1.39: STATUS 56 only; F-1.40 (D3): also 57..69, the registers of the last read stall
+        self.go_desk()
+        self.meter.diag = list(range(100, 170))
+        self.app.fw_kind = 'fast'
+        self.app.version = 'F-1.39'
+        d = self.app.command({'diag_read': True})['diag']
+        self.assertEqual((d['stalls'], d['regs']), (156, None))
+        self.app.version = 'F-1.40'
+        d = self.app.command({'diag_read': True})['diag']
+        self.assertEqual((d['stalls'], d['regs']), (156, list(range(157, 170))))
+        self.assertIn('at the last read stall: SDIO_POWER', d['text'])
+        self.assertIsNone(d['dips'])
+        self.meter.diag = list(range(100, 208))     # F-1.42 (D5 / D5b): also 70..107, the supply dips
+        self.app.version = 'F-1.42'
+        d = self.app.command({'diag_read': True})['diag']
+        self.assertEqual(d['dips'], list(range(170, 208)))
+        self.assertIn('supply dips since the reset', d['text'])
+
 
 class CardCommands(AppCase):
     def setUp(self):

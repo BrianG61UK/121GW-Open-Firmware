@@ -278,6 +278,62 @@ class Link2Connect(AppCase):
         self.assertEqual(self.meter.l2_pace, app_mod.PACE_START)
         self.assertIn('link 2           on (F-1.31)', report.build(self.app))
 
+    def test_a8_echo_missing_with_blocks_arriving_counts_as_on(self):
+        """P6 (2026-12-13 13:18): the meter took 0xA8 but its echo was not seen; the blocks it then sends must stay
+        decoded."""
+        keys = []
+        def key(code):
+            keys.append(code)
+            return True
+        self.app._key_with_echo = key
+        self.app._l2_request = lambda: keys.append(0xA8) or 'blocks'   # no echo, blocks came
+        self.app._link2_connect()
+        self.assertEqual(keys, [0xAA + app_mod.PACE_START, 0xA8])
+        self.assertTrue(self.app.l2c['on'])
+        self.assertTrue(self.app.link.l2_expected)
+        self.assertTrue(any('no echo of 0xA8, but blocks arrive' in e for e in self.events()))
+
+    def test_a8_echo_missing_without_blocks_stays_off(self):
+        self.app._key_with_echo = lambda code: True
+        self.app._l2_request = lambda: None
+        self.app._link2_connect()
+        self.assertFalse(self.app.l2c.get('on'))
+        self.assertFalse(self.app.link.l2_expected)
+        self.assertTrue(any('no echo of 0xA8 and no blocks' in e for e in self.events()))
+
+    def l2_request_with(self, after_send):
+        """P7: run _l2_request against a link whose answer to each 0xA8 is after_send(n) (n = 1, 2, ...); returns
+        (result, number of 0xA8 sent)."""
+        L = self.app.link
+        sent = []
+        def send(pkt, timeout=5.0):
+            sent.append(bytes(pkt))
+            after_send(len(sent))
+        L.send = send
+        return self.app._l2_request(), len(sent)
+
+    def test_a8_not_sent_again_when_blocks_come(self):
+        # P7: a second 0xA8 while link 2 runs stopped F-1.31 .. F-1.40 completely (ble/link2.s l2_request)
+        L = self.app.link
+        def blocks(n):
+            L.l2.stats['blocks'] += 3                     # the meter switched link 2 on; its echo was lost
+        self.assertEqual(self.l2_request_with(blocks), ('blocks', 1))
+
+    def test_a8_sent_again_when_plain_frames_show_it_was_lost(self):
+        L = self.app.link
+        def plain_then_echo(n):
+            if n == 1:
+                L.plain_status += 5                       # status frames go on plain: the 0xA8 did not arrive
+            else:
+                self.app._key_echo = frames.key_frame(0xA8)
+        self.assertEqual(self.l2_request_with(plain_then_echo), ('echo', 2))
+
+    def test_a8_not_sent_again_into_silence(self):
+        self.assertEqual(self.l2_request_with(lambda n: None), (None, 1))
+
+    def events(self):
+        return [text for _, text in self.app.events]
+
     def test_older_firmware_gets_the_note(self):
         self.app.version = 'F-1.30'
         self.app._link2_connect()
@@ -349,7 +405,7 @@ class Link2Connect(AppCase):
         class Rec:
             cancelled = False
 
-            def request(self, rtype, payload=b'', timeout=None, retries=1, answer=card.ANSWER_MAX):
+            def request(self, rtype, payload=b'', timeout=None, retries=1, answer=card.ANSWER_MAX, early=False):
                 seen.append((rtype, answer))
                 raise card.CardError('no answer')
         with self.assertRaises(card.CardError):

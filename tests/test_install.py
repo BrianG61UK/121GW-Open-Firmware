@@ -66,6 +66,19 @@ class ReleaseList(unittest.TestCase):
         for bad in ('v9.9.9', 'v8.8.8', 'like205-v1.0.0', None):
             self.assertNotIn(bad, tags)
 
+    def test_bootloader_mark(self):
+        # B1 (2026-12-15): the version for the bootloader mark; B-0.00 never (the meter would report B-0.00)
+        self.assertEqual(releases.bootloader_mark('B-1.18'), (1, 1, 8))
+        self.assertEqual(releases.mark_word(releases.bootloader_mark('B-1.18')), 0x00010108)
+        self.assertEqual(releases.mark_word(releases.bootloader_mark('B-9.99')), 0x00090909)
+        for bad in (None, '', 'EEV', 'F-1.18', 'B-1.1', 'B-0.00', 'B-1.1\u0663', ' B-1.18'):
+            self.assertIsNone(releases.bootloader_mark(bad), bad)
+        self.assertEqual(releases.version_of_bootloader('B-0.00'), (0, 0, 0))     # the meter's own report stays readable
+
+    def test_bootloader_tag_0_0_0_not_offered(self):
+        r = releases.parse_releases([{'tag_name': 'bl-v0.0.0'}, {'tag_name': 'bl-v1.1.8'}])
+        self.assertEqual([e['text'] for e in r['bootloader']], ['B-1.18'])
+
     def test_latest_functions_use_the_list_and_pages_are_followed(self):
         pages = []
 
@@ -401,15 +414,24 @@ class Install(AppCase):
         data = bl_image(size=3000)
         self.app.stage_file('bootloader', 'bl.bin', data)
         with self.assertRaises(ValueError):                                    # not without the word
-            self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True})
-        self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True, 'confirm': install.CONFIRM_WORD})
+            self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True, 'bl_version': 'B-1.18'})
+        with self.assertRaises(ValueError) as cm:                              # not without its version (no B-0.00)
+            self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True, 'confirm': install.CONFIRM_WORD})
+        self.assertIn('version of this bootloader', str(cm.exception))
+        with self.assertRaises(ValueError) as cm:                              # and not B-0.00
+            self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True, 'confirm': install.CONFIRM_WORD,
+                              'bl_version': 'B-0.00'})
+        self.assertIn('version of this bootloader', str(cm.exception))
+        self.assertEqual(self.calls, [])
+        self.app.command({'install_chosen': True, 'kind': 'bootloader', 'staged': True, 'confirm': install.CONFIRM_WORD,
+                          'bl_version': 'B-1.18'})
         u = self.done()
         self.assertEqual(u['state'], 'done')
-        self.assertEqual(self.calls[1][1:], (data, transfer.KIND_BOOTLOADER, None, 'bl.bin'))     # version word 0 (none sent)
+        self.assertEqual(self.calls[1][1:], (data, transfer.KIND_BOOTLOADER, 0x00010108, 'B-1.18'))   # the mark's version
         ready = self.calls[2][1]
-        self.app.mode = 'bootloader'
-        self.assertFalse(ready())
-        self.app.mode = 'firmware'
+        self.app.mode, self.app.bl = 'firmware', 'B-0.00'
+        self.assertFalse(ready())                                              # the meter must report the version given
+        self.app.bl = 'B-1.18'
         self.assertTrue(ready())
 
     def test_bootloader_file_refused_on_eevblogs_bootloader(self):

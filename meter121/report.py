@@ -135,10 +135,10 @@ def link_details(app):
     if c.get('on'):
         from .app import PACE_TICKS
         s = app.link.l2.stats
-        w('link 2           on (F-1.31): %.1f blocks a second; %d blocks, %d corrected, %d lost, %d stale; %d readings; '
-          'the meter dropped %d; locked %d time(s)' % (1.0 / (PACE_TICKS[c['pace']] * frames.L2_TICK_S), s['blocks'],
-                                                      s['corrected'], s['lost'], s['stale'], s['readings'],
-                                                      s['meter_dropped'], s['locks']))
+        w('link 2           on (F-1.31): %.1f blocks a second; %d blocks, %d corrected, %d lost, %d partial, %d stale; '
+          '%d readings; the meter dropped %d; locked %d time(s)' % (
+              1.0 / (PACE_TICKS[c['pace']] * frames.L2_TICK_S), s['blocks'], s['corrected'], s['lost'],
+              s.get('partial', 0), s['stale'], s['readings'], s['meter_dropped'], s['locks']))
     note = app.link2_note()
     if note:
         w('link note        ' + note)

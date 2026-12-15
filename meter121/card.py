@@ -51,11 +51,13 @@ import struct
 import time
 import zlib
 
-from . import transfer
+from . import frames, transfer
 
 # ---------------------------------------------------------------------------------------------------- byte layouts
 T_LIST, T_READ, T_CHUNK, T_DELETE, T_INFO, T_FORMAT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 T_READZ = 0x1A                                     # READ, packed by the meter (firmware F-1.32, IMP-63)
+T_WHERE, T_SHOW = 0x1B, 0x1C                       # meter API on every screen (firmware F-1.33, ble/bfapi.s IMP-65): which
+                                                   # page is shown / show SETUP page n (payload: the item)
 FORMAT_WORD = b'FORMAT'                            # the only payload the meter's FORMAT accepts (ble/bftsd.s)
 T_ANSWER = 0x82                                    # type byte of every answer to the requests above and to settings.py
 ST_OK, ST_NOT_NOW, ST_NOT_FOUND, ST_NAME, ST_ARG, ST_PROTECTED, ST_CARD, ST_NO_FORMAT = 0, 3, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25
@@ -279,6 +281,13 @@ class Client:
         self.seq = 0
         self.cancelled = False
         self.block_time = 0.0                          # link 2 (app.py): seconds of one block at the pace; 0 without
+        self.damage = None                             # E1h (app.py): () -> (damaged link 2 blocks so far, last_rx)
+
+    def _damaged_and_quiet(self, lost0, t_send):
+        """E1h: since the send a link 2 block was damaged, a notification came after the send (part of the answer
+        arrived) and the meter has been quiet L2_QUIET since: this send's answer cannot come whole."""
+        lost, last_rx = self.damage()
+        return lost > lost0 and last_rx > t_send and time.monotonic() - last_rx >= frames.L2_QUIET
 
     def l2_wait(self, answer=ANSWER_MAX):
         """Seconds a request waits at least with link 2 on for an answer of at most `answer` bytes: twice its TEXT
@@ -287,28 +296,37 @@ class Client:
             return 0.0
         return 2.0 * -(-answer // L2_TEXT_MAX) * self.block_time + 1.0
 
-    def request(self, rtype, payload=b'', timeout=None, retries=RETRIES, answer=ANSWER_MAX):
+    def request(self, rtype, payload=b'', timeout=None, retries=RETRIES, answer=ANSWER_MAX, early=False):
         """(status, field, data) of the answer to the request; CardError after `retries` sends without an answer.  The
         status is returned as it is (the caller decides).  `answer`: the most bytes the answer can have (GitHub issue
-        49: a small piece waits for its own blocks with link 2 on, not for the largest answer's)."""
+        49: a small piece waits for its own blocks with link 2 on, not for the largest answer's).  `early` (E1h, only
+        the careful CHUNK and LIST, which are safe to repeat): with self.damage set, the wait of a send ends as soon as
+        its answer is known damaged and the meter has been quiet L2_QUIET, instead of at the timeout."""
         timeout = max(timeout or TIMEOUTS.get(rtype, 10.0), self.l2_wait(answer))
+        watch = early and self.damage is not None
         self.seq = (self.seq + 1) & 0xFFFF
         seq = self.seq
         pkt = transfer.packet(rtype, seq, payload)
         for _ in range(retries):
             while not self.answers.empty():
                 self.answers.get_nowait()
+            lost0 = self.damage()[0] if watch else 0       # before the send: a loss during the write counts (E1h)
             self.send(pkt)
-            end = time.monotonic() + timeout
+            t_send = time.monotonic()
+            end = t_send + timeout
             while time.monotonic() < end:
                 if self.cancelled:
                     raise CardError('cancelled')
                 try:
-                    frame = self.answers.get(timeout=min(0.5, max(0.01, end - time.monotonic())))
+                    frame = self.answers.get(timeout=min(0.05 if watch else 0.5, max(0.01, end - time.monotonic())))
                 except queue.Empty:
+                    if watch and self._damaged_and_quiet(lost0, t_send):
+                        break                                  # E1h: this send's answer is damaged, send again now
                     continue
                 a = parse_answer(frame)
                 if a is None or a[0] != seq:
+                    if watch and self.answers.empty() and self._damaged_and_quiet(lost0, t_send):
+                        break                                  # an earlier send's answer only: as above
                     continue
                 return a[1:]
         raise CardError('no answer from the meter (is "Ld-bt" still shown on it?)')
@@ -376,7 +394,8 @@ class Card:
             t0 = time.monotonic()
             try:
                 status, field, data = self.c.request(T_LIST, list_request(start, self._most), retries=1,
-                                                     timeout=self._careful_wait() if self._rtts else TIMEOUTS[T_LIST])
+                                                     timeout=self._careful_wait() if self._rtts else TIMEOUTS[T_LIST],
+                                                     early=True)
             except CardError:
                 if self.c.cancelled:
                     raise
@@ -479,7 +498,8 @@ class Card:
                 t0 = time.monotonic()
                 try:
                     status, field, data = self.c.request(T_CHUNK, chunk_request(idx, size), retries=1,
-                                                         timeout=self._careful_wait(), answer=ANSWER_HEAD + size)
+                                                         timeout=self._careful_wait(), answer=ANSWER_HEAD + size,
+                                                         early=True)
                 except CardError:
                     if self.c.cancelled:
                         raise

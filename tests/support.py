@@ -87,6 +87,13 @@ class FakeMeter:
         self.l2_on = False
         self.l2_pace = None
         self.get_pages = []                            # (start, max) of every paged GET
+        self.api_fw = False                            # firmware F-1.33: WHERE (0x1B) and SHOW (0x1C) on every screen (ble/bfapi.s)
+        self.item = 0                                  # set_item: the SETUP page shown (39 is page Ld)
+        self.where_flags = 0                           # WHERE flags bits 1..6 (bit 0 follows on_ld)
+        self.edit = 0                                  # set_edit
+        self.show_ld_late = False                      # True: SHOW 39 is answered, but page Ld never answers a status request
+        self.unreachable = set()                       # items SHOW answers 0x22 for (no such page in this function)
+        self.lose_show_answers = 0                     # SHOW answers to lose (the page changes, the answer does not arrive)
         self.mclock = {'hz0': 4187000, 'hz': 4194100, 'trim': -3, 'status': 1, 'steps': 6, 'brr': 218, 'cal_run': 0x9D,
                        'cal_now': 0x9D}
 
@@ -125,7 +132,9 @@ class FakeMeter:
             if self.l2_fw and 0xAA <= frames._pair(pkt, 1) <= 0xB2:
                 self.l2_pace = frames._pair(pkt, 1) - 0xAA
             return
-        if not self.on_ld:
+        if self.api_fw and pkt[:3] in (b'\xB5\x5B\x1B', b'\xB5\x5B\x1C') and self._api(pkt):
+            return
+        if not self.on_ld and not (self.api_fw and pkt[2:3] in (b'\x16', b'\x17')):   # F-1.33: GET / PUT everywhere
             return
         if pkt[:2] != b'\xB5\x5B' or frames.crc16(pkt[2:-2]) != pkt[-2] | pkt[-1] << 8:
             return                                     # a damaged request: the meter answers 0x81 status 1, never 0x82
@@ -153,6 +162,35 @@ class FakeMeter:
         if self.damage_rate and self.rng.random() > (1.0 - self.damage_rate) ** len(pkt):
             return                                     # one byte of it damaged: the reassembler drops the answer
         self._out(pkt)
+
+    def _api(self, pkt):
+        """WHERE / SHOW as ble/bfapi.s answers them (on every screen, page Ld included): True when answered."""
+        if frames.crc16(pkt[2:-2]) != pkt[-2] | pkt[-1] << 8:
+            return False
+        rtype, seq, n = struct.unpack_from('<BHB', pkt, 2)
+        payload = pkt[6:6 + n]
+        self.sent.append((rtype, payload))
+        if rtype == card.T_WHERE:
+            flags = self.where_flags | (1 if self.on_ld else 0)
+            self._out(card.answer_packet(seq, card.ST_OK, 1, bytes([2, 0, self.item, self.edit, flags])))
+            return True
+        if len(payload) != 1:
+            self._out(card.answer_packet(seq, card.ST_NOT_NOW, 0, b''))
+            return True
+        if self.where_flags & 0b1101110 or self.edit:  # bfapi.s: logging, MEM, calibration, power-on window, restart, edit
+            self._out(card.answer_packet(seq, card.ST_NOT_NOW, 0, b''))
+            return True
+        item = payload[0]
+        if not (0 <= item <= 12 or 20 <= item <= 48) or item in self.unreachable:
+            self._out(card.answer_packet(seq, 0x22, 0, b''))
+            return True
+        self.item = item
+        self.on_ld = item == 39 and not self.show_ld_late
+        if self.lose_show_answers:
+            self.lose_show_answers -= 1
+            return True
+        self._out(card.answer_packet(seq, card.ST_OK, item, b''))
+        return True
 
     # -- the meter side: (status, field, data)
     def _entry(self, name):

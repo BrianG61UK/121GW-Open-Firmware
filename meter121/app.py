@@ -100,6 +100,16 @@ OFFLINE_AFTER = 60.0                             # seconds the link may stay dow
 
 MCLOCK_MIN_VERSION = (1, 1, 7)                   # firmware F-1.17: key code 0x96 / frame FA, STATUS 49..55 (sys/msical.s)
 LEAVE_MIN_VERSION = (1, 1, 7)                    # firmware F-1.17: the page Ld request LEAVE (type 0x19, ble/bft.s)
+API_MIN_VERSION = (1, 3, 3)                      # firmware F-1.33: the meter API on every screen: WHERE 0x1B, SHOW 0x1C, the
+                                                 # settings GET / PUT outside page Ld (ble/bfapi.s, IMP-65)
+STALL_MIN_VERSION = (1, 3, 9)                    # firmware F-1.39: STATUS 56, card read stalls ended with CMD12 (sd/diskio.s)
+REGS_MIN_VERSION = (1, 4, 0)                     # firmware F-1.40: STATUS 57..69, the registers of the last read stall (D3)
+DIPS_MIN_VERSION = (1, 4, 2)                     # firmware F-1.42: STATUS 70..107, supply dips during card reads, writes and idle time (D5 / D5b)
+RWAIT_MIN_VERSION = (1, 4, 5)                    # firmware F-1.45: STATUS 116, read blocks without an end in 250 ms (D8b)
+C13_MIN_VERSION = (1, 4, 4)                      # firmware F-1.44: STATUS 108..115, the CMD13 polling of the last read stall (D8)
+ITEM_LD = 39                                     # set_item of the SETUP page Ld (set/menu.s)
+SHOW_WAIT = 3.0                                  # seconds for the answer to WHERE / SHOW (sent twice at most)
+LD_OPEN_WAIT = 5.0                               # seconds for page Ld to answer the status request after SHOW 39
 MCLOCK_STATUS_FIRST, MCLOCK_STATUS_COUNT = 49, 7 # page Ld STATUS indices of the clock measurement
 
 # the program's own settings (SETTINGS view), stored in settings.json; the meter's SETUP settings are on the meter
@@ -291,6 +301,11 @@ class Companion:
                     time.sleep(0.05)
                 self.event('version question: %s' % ('answer %s' % self._ver if self._ver is not None else
                                                      'echo only' if self._echo is not None else 'no answer'))
+                if self._ver is not None or self._echo is not None:
+                    if self.link.l2.locked:              # blocks of link 2, kept from an earlier connection (link.py)
+                        self.event('link 2 blocks from an earlier connection: decoded')
+                    else:
+                        self.link.l2_expected = False    # plain answers: no decoder in front (it holds bytes back)
                 if self._ver is not None:
                     self.fw_kind, self.version = 'fast', self._ver
                     self.bl = self._ask_bootloader()
@@ -309,6 +324,7 @@ class Companion:
                     v = self._boot_probe()
                     self.event('update-mode probe: %s' % ('bootloader %d.%d.%d' % v if v is not None else 'no answer'))
                     if v is not None:
+                        self.link.l2_expected = False    # the bootloader answers plain
                         self.bl, self.mode = releases.bootloader_text(v), 'bootloader'
                         self._check_release()
                     else:
@@ -370,13 +386,16 @@ class Companion:
                 if self.desk:
                     raise RuntimeError('page Ld owns the link')
                 if not self._key_with_echo(0xAA + idx):
-                    self.event('link 2: no echo after %d tries' % XDIAG_TRIES)
+                    self.event('link 2: no echo of the pace key after %d tries' % XDIAG_TRIES)
                     return
                 self.link.l2_expected = True             # from the 0xA8 echo on the meter sends blocks
-                if not self._key_with_echo(0xA8):
+                got = self._l2_request()
+                if got is None:
                     self.link.l2_expected = False
-                    self.event('link 2: no echo after %d tries' % XDIAG_TRIES)
+                    self.event('link 2: no echo of 0xA8 and no blocks')
                     return
+                if got == 'blocks':
+                    self.event('link 2: no echo of 0xA8, but blocks arrive: the meter sends link 2')
         except (RuntimeError, OSError, TimeoutError) as e:
             self.event('link 2: the meter was not told (%s)' % e)
             return
@@ -458,7 +477,7 @@ class Companion:
         c['win'] = cur
         if s['blocks'] == blocks0 and self._st_n > st0:
             with self._ops('link 2', need_desk=False, wait=0.0):
-                if not (self._key_with_echo(0xAA + c['pace']) and self._key_with_echo(0xA8)):
+                if not (self._key_with_echo(0xAA + c['pace']) and self._l2_request()):
                     raise RuntimeError('the meter did not echo link 2')
             self.event('link 2 set again (the meter had left it)')
             return
@@ -546,18 +565,64 @@ class Companion:
         v = releases.version_of_meter(self.version)
         return self.fw_kind == 'fast' and v is not None and v >= LEAVE_MIN_VERSION
 
+    def where(self):
+        """The meter API's WHERE (F-1.33 on): dial position, function, SETUP page (set_item), edit state and flags."""
+        if not self._api_supported():
+            raise RuntimeError('this firmware (%s) has no meter API (F-1.33 or newer needed)' % (self.version or 'unknown'))
+        with self._ops('where', need_desk=False, wait=LINK_WAIT) as (_, client):
+            return dict(self._where(client), ok=True)
+
+    def show_page(self, item):
+        """The meter API's SHOW (F-1.33 on): the meter goes to SETUP page `item` (set_item 0..12, 20..48) with the
+        steps of SETUP presses; answers the meter's status (0 shown, 3 not now, 0x22 not reachable here) and WHERE."""
+        if not isinstance(item, int) or isinstance(item, bool) or not (0 <= item <= 12 or 20 <= item <= 48):
+            raise ValueError('the page must be a SETUP item 0..12 or 20..48')
+        if not self._api_supported():
+            raise RuntimeError('this firmware (%s) has no meter API (F-1.33 or newer needed)' % (self.version or 'unknown'))
+        with self._ops('show page', need_desk=False, wait=LINK_WAIT) as (_, client):
+            try:
+                st, _, _ = client.request(card.T_SHOW, bytes([item]), timeout=SHOW_WAIT, retries=2,
+                                          answer=card.ANSWER_HEAD)
+            except card.CardError as e:
+                raise RuntimeError('no answer to SHOW: %s' % e) from e
+            where = self._where(client)
+        self.event('page %d asked for (SHOW: status %d), the meter shows page %d' % (item, st, where['item']))
+        if st != 0:
+            why = self._show_refusal(where) if st == 3 else 'the page does not exist in this function'
+            raise RuntimeError('the meter did not show page %d: %s' % (item, why or 'status %d' % st))
+        return dict(where, ok=True)
+
+    def _leave_possible(self):
+        """True when LEAVE is sent: the meter takes it (F-1.17 on), or its version is not known because the program
+        connected while page Ld was shown (the version is asked only once the meter leaves the page, issue 30): then
+        LEAVE is tried, and a firmware without it gives no answer."""
+        return self._leave_supported() or (self.desk and self.version is None and self.fw_kind == 'unknown')
+
     def leave_ld(self):
         """Leave the page Ld from here (keys do not reach the meter while the page owns the link)."""
-        if not self._leave_supported():
-            raise RuntimeError('this firmware (%s) cannot be told to leave the page Ld: press SETUP on the meter '
-                               '(F-1.17 or newer needed)' % (self.version or 'unknown'))
+        old = ('this firmware (%s) cannot be told to leave the page Ld: press SETUP on the meter (F-1.17 or newer '
+               'needed)' % (self.version or 'unknown'))
+        if not self._leave_possible():
+            raise RuntimeError(old if self.desk else 'page Ld is not shown')
         wait = LINK_WAIT
         if self.card_st['busy']:                         # a card operation that keeps retrying holds the link (GitHub
             self.card_cancel()                           # issue 9: "the link is busy: list"): stop it first; it ends
             wait = LINK_WAIT + LEAVE_CANCEL_WAIT         # at its next half-second check of the answers
             self.event('leave page Ld: the running card operation (%s) is stopped' % self.card_st['op'])
-        with self._ops('leave page Ld', wait=wait) as (sender, _):
-            sender.leave()
+        unknown = not self._leave_supported()
+        stopped = wait > LINK_WAIT
+        try:
+            with self._ops('leave page Ld', need_desk=False, wait=wait) as (sender, _):
+                if not self.desk and stopped:            # the stopped operation had shown page Ld itself and has
+                    self.event('page Ld left: the stopped card operation showed the page before again')
+                    return {'ok': True}                  # shown the page before again (_ops, _close_ld)
+                if not self.desk:
+                    raise RuntimeError('page Ld is not shown')
+                sender.leave()
+        except transfer.TransferError as e:
+            if unknown:                                  # version not known: a firmware before F-1.17 does not answer
+                raise RuntimeError(old) from e
+            raise
         self.event('page Ld left by the program (LEAVE request)')
         return {'ok': True}
 
@@ -654,6 +719,10 @@ class Companion:
         self.event('the meter did not answer for %.0f s (3 questions): connecting again' % (time.time() - self._alive[0]))
         self._pace_fail('the link stalled')              # a stalled link counts against the pace (issue 30)
         self._alive = (time.time(), L.rx_bytes)
+        try:                                             # P7: a meter with F-1.31 .. F-1.40 stuck after a second 0xA8 sends
+            L.send(HB_OFF, timeout=1.0)                  # nothing until 0xFD (l2_off); it reaches the meter while the
+        except (RuntimeError, OSError, TimeoutError):    # link still takes writes
+            pass
         L.connect(L.device[0] if L.device else L.address)   # ends the dead connection, searches the same meter again
 
     def disconnect_clean(self):
@@ -680,6 +749,32 @@ class Companion:
             if self._key_echo == frame:
                 return True
         return False
+
+    def _l2_request(self):
+        """Key code 0xA8 (link 2 on): 'echo' when the meter echoed it, 'blocks' when link 2 blocks came without the echo,
+        None when neither.  The caller holds the link (_ops).
+        P7 (2026-12-13, a meter with F-1.40): a second 0xA8 while the meter's link 2 already runs stopped every
+        transmission of F-1.31 .. F-1.40 until 0xFD (ble/link2.s l2_request).  So 0xA8 is sent again only when, since the
+        last send, no link 2 block came, the decoder is not locked, and a plain status frame came (the meter's link 2
+        is off while it sends those); after XDIAG_WAIT with nothing at all it is not sent again either (the alive
+        check deals with a silent link)."""
+        frame = frames.key_frame(0xA8)
+        L = self.link
+        first = L.l2.stats['blocks']
+        for _ in range(XDIAG_TRIES):
+            self._key_echo = None
+            blocks0, plain0 = L.l2.stats['blocks'], L.plain_status
+            L.send(frame)
+            end = time.time() + XDIAG_WAIT
+            while time.time() < end and self._key_echo != frame:
+                time.sleep(0.02)
+            if self._key_echo == frame:
+                return 'echo'
+            if L.l2.locked or L.l2.stats['blocks'] != blocks0:
+                return 'blocks'                          # link 2 runs, its echo was lost: no second 0xA8
+            if L.plain_status == plain0:
+                return None                              # no answer at all: not sent again
+        return 'blocks' if L.l2.stats['blocks'] != first else None
 
     def _mclock_supported(self):
         """True when the connected meter runs F-1.17 or newer: only that firmware measures its clock (key code 0x96,
@@ -956,10 +1051,13 @@ class Companion:
                 missed = self._end_missed(e)
         else:
             before = self.bl
+            # the version word of START goes into the bootloader mark: a release's, or the one given with an own file
+            # (_plan); never 0 (B-0.00).  Checked before update mode, so a refusal leaves the meter as it was
+            ver = releases.bootloader_mark(pick['expect'])
+            if ver is None:
+                raise transfer.TransferError('no version for the bootloader mark: nothing sent')
             self._enter_update_mode()
-            ver = releases.version_of_bootloader(text) if pick['expect'] else None     # a file of the user's own: version word 0
-            missed = self._boot_send(boot, transfer.KIND_BOOTLOADER, ver[0] << 16 | ver[1] << 8 | ver[2] if ver else None,
-                                     text)
+            missed = self._boot_send(boot, transfer.KIND_BOOTLOADER, releases.mark_word(ver), text)
             # a bootloader transfer leaves the firmware mark: after a refused END the old bootloader starts the old
             # firmware too.  Only an expected version other than the one before (known) tells an accepted END from a
             # refused one
@@ -1188,7 +1286,15 @@ class Companion:
             if s is None or s['kind'] != kind:
                 raise ValueError('no checked %s file chosen' % kind)
             plan = install.make_plan(kind, facts, custom={'name': s['name'], 'size': s['size'], 'sha256': s['sha256']})
-            return plan, {'text': s['name'], 'tag': None, 'data': s['data'], 'expect': None}
+            expect = None
+            if kind == 'bootloader':                     # the version word of START goes into the bootloader mark the
+                v = releases.bootloader_mark(c.get('bl_version'))    # firmware reports (B-A.BC); a file of
+                if v is None:                            # one's own does not carry it in a form that can be read, so
+                    plan = dict(plan, refusal=plan['refusal'] or  # it is given with the file, never 0 (B-0.00)
+                                'give the version of this bootloader file (B-A.BC, not B-0.00; its make prints BL_VERSION)')
+                else:
+                    expect = releases.bootloader_text(v)
+            return plan, {'text': expect or s['name'], 'tag': None, 'data': s['data'], 'expect': expect}
         tag = c.get('tag')
         lst = self._published(kind)
         found = [e for e in lst if e['tag'] == tag]
@@ -1255,41 +1361,133 @@ class Companion:
             return 'a firmware or bootloader update is running'
         if self.card_st['busy']:
             return 'a card operation is running: %s' % self.card_st['op']
-        if not self.desk:
+        if not self.desk and not self._api_supported():
             return 'show the SETUP page Ld on the meter (Bluetooth on, logging off)'
         return None
+
+    def _api_supported(self):
+        """True when the meter (F-1.33 or newer, fast firmware) takes the meter API on every screen: WHERE, SHOW and the
+        settings GET / PUT outside page Ld (ble/bfapi.s), so the program can open page Ld itself."""
+        v = releases.version_of_meter(self.version)
+        return self.fw_kind == 'fast' and v is not None and v >= API_MIN_VERSION
+
+    def _where(self, client):
+        """The meter's WHERE answer: {'dial', 'mode', 'item', 'edit', 'flags'} (ble/bfapi.s); RuntimeError without one."""
+        try:
+            st, _, data = client.request(card.T_WHERE, timeout=SHOW_WAIT, retries=2, answer=card.ANSWER_HEAD + 5)
+        except card.CardError as e:
+            raise RuntimeError('the meter did not say which page it shows (%s)' % e) from e
+        if st != 0 or len(data) < 5:
+            raise RuntimeError('the meter did not say which page it shows (status %d)' % st)
+        return {'dial': data[0], 'mode': data[1], 'item': data[2], 'edit': data[3], 'flags': data[4]}
+
+    @staticmethod
+    def _show_refusal(where):
+        """Why the meter refuses SHOW, from its WHERE answer (the refusals of ble/bfapi.s api_request)."""
+        f = where['flags']
+        for bit, text in ((6, 'it restarts for an install'), (3, 'it is in calibration mode'), (1, 'it is logging'),
+                          (2, 'it shows the MEM view'), (5, 'it was just switched on (wait 2 s)')):
+            if f >> bit & 1:
+                return text
+        if where['edit']:
+            return 'a SETUP page is being changed on it'
+        return None
+
+    def _open_ld(self, sender, client):
+        """Show page Ld for an operation (meter API SHOW 39): returns the page shown before (to show again afterwards),
+        or None when page Ld was already shown.  RuntimeError with the meter's reason when it cannot show the page."""
+        where = self._where(client)
+        if where['flags'] & 1:                           # page Ld owns the link already
+            self.desk = True
+            return None
+        try:
+            st, _, _ = client.request(card.T_SHOW, bytes([ITEM_LD]), timeout=SHOW_WAIT, retries=2,
+                                      answer=card.ANSWER_HEAD)
+        except card.CardError as e:
+            try:                                         # the answer lost, not the request: the page can be Ld now
+                now = self._where(client)
+            except RuntimeError:
+                now = None
+            if now is not None and now['flags'] & 1:
+                self.desk = True
+                self._close_ld(client, where['item'])
+            raise RuntimeError('the meter did not answer the request to show page Ld (%s)' % e) from e
+        if st != 0:
+            why = self._show_refusal(where)
+            raise RuntimeError('the meter cannot show page Ld now%s' % ((': ' + why) if why else
+                                                                        ' (status %d)' % st))
+        end = time.time() + LD_OPEN_WAIT
+        while time.time() < end:
+            if sender.probe():
+                self.desk = True
+                self._plain_on_ld()
+                self.event('page Ld shown by the program (SHOW, page %d before)' % where['item'])
+                return where['item']
+        self._close_ld(client, where['item'])
+        raise RuntimeError('the meter did not answer on page Ld after the request to show it')
+
+    def _close_ld(self, client, item):
+        """After an operation for which the program showed page Ld: the page shown before again (SHOW item), so the
+        readings come again; a failure is only noted (the page can still be left with LEAVE or SETUP).  `client` is the
+        operation's own page client (_ops), which card_cancel does not reach."""
+        try:
+            st, _, _ = client.request(card.T_SHOW, bytes([item]), timeout=SHOW_WAIT, retries=2, answer=card.ANSWER_HEAD)
+            self.event('page %d shown again by the program (SHOW: status %d)' % (item, st))
+            if st == 0:
+                self.desk = False                        # the meter left page Ld (its readings come again)
+        except card.CardError as e:
+            self.event('page %d not shown again: %s' % (item, e))
 
     @contextmanager
     def _ops(self, what, need_desk=True, wait=0.0):
         """Exclusive use of the link for one operation of the file-transfer protocol (the meter takes one request at a
         time): yields (Sender for the 0x81 answers, card.Client for the 0x82 answers).  RuntimeError when the link is
         not connected, an update has it, another operation still runs after `wait` seconds, or (need_desk) the page Ld
-        is not shown.  Commands of the user wait LINK_WAIT, because the desk watcher's page check holds the link for
-        up to DESK_PROBE_TIMEOUT every DESK_PERIOD while no status frames come; the watcher itself does not wait."""
+        is not shown and the meter cannot be told to show it.  With the meter API (F-1.33 on) a need_desk operation
+        shows page Ld itself (SHOW 39) and afterwards the page shown before.  Commands of the user wait LINK_WAIT,
+        because the desk watcher's page check holds the link for up to DESK_PROBE_TIMEOUT every DESK_PERIOD while no
+        status frames come; the watcher itself does not wait."""
         if self.link.state != 'connected':
             raise RuntimeError('not connected to a meter')
         if self._update_active():
             raise RuntimeError('a firmware or bootloader update is running')
-        if need_desk and not self.desk:
+        if need_desk and not self.desk and not self._api_supported():
             raise RuntimeError('show the SETUP page Ld on the meter first (Bluetooth on, logging off)')
         if not self._bft_lock.acquire(timeout=wait):
             raise RuntimeError('the link is busy: %s' % (self._bft_what or 'another operation'))
-        if need_desk and not self.desk:                  # the page was left while this command waited for the link
+        if need_desk and not self.desk and not self._api_supported():   # the page was left while this command waited
             self._bft_lock.release()
             raise RuntimeError('show the SETUP page Ld on the meter first (Bluetooth on, logging off)')
         self._bft_what = what
         sender = self._ops_sender = transfer.Sender(self.link.send)
         client = card.Client(self.link.send, self._ext_answers)
         client.block_time = self._l2_block_time()
+        client.damage = self.link.l2_damage                          # E1h: early resend of a damaged careful piece; the
+        pager = card.Client(self.link.send, self._ext_answers)     # SHOW / WHERE around the operation: not cancelled
+        pager.block_time = client.block_time                         # by card_cancel (it reaches _card_client only)
+                                                                     # pager keeps damage None (E1h, runs off page Ld)
         self._card_client = client
         while not self._ext_answers.empty():
             self._ext_answers.get_nowait()
+        back = None
         try:
+            if need_desk and not self.desk:
+                back = self._open_ld(sender, pager)
             yield sender, client
         finally:
+            self._card_client = None
+            if back is not None and back != ITEM_LD:
+                self._close_ld(pager, back)
             self._ops_sender = self._card_client = None
             self._bft_what = ''
             self._bft_lock.release()
+
+    def _plain_on_ld(self):
+        """Page Ld answered: when the decoder has not locked on link-2 blocks, the meter sends plain bytes, so the bytes
+        stop passing the decoder (it holds up to 39 bytes back for L2_IDLE_FLUSH while it hunts).  Link 2, when switched
+        on later, sets l2_expected again (_link2_connect)."""
+        if self.link.l2_expected and not self.link.l2.locked and not self.l2c.get('on'):
+            self.link.l2_expected = False
 
     def _watch_desk(self):
         """Desk mode: while the meter shows page Ld it sends no status frames and answers the transfer's status request
@@ -1307,6 +1505,7 @@ class Companion:
                     was, self.desk = self.desk, sender.probe(DESK_PROBE_TIMEOUT)
                 if self.desk and not was:
                     self.event('page Ld shown')
+                    self._plain_on_ld()
             except RuntimeError:
                 continue                                 # the link is in use: desk stays as it is
             except (OSError, TimeoutError):
@@ -1348,9 +1547,20 @@ class Companion:
                         values.append(sender.status_value(i))
                     except transfer.TransferError:
                         break                           # a firmware before F-1.11: the values end here
+                v = releases.version_of_meter(self.version)
+                fast = self.fw_kind == 'fast' and v is not None
+                stalls = sender.status_value(diag.STALL_INDEX) if fast and v >= STALL_MIN_VERSION else None
+                regs = ([sender.status_value(diag.REGS_INDEX + i) for i in range(diag.REGS_COUNT)]
+                        if fast and v >= REGS_MIN_VERSION else None)
+                dips = ([sender.status_value(diag.DIPS_INDEX + i) for i in range(diag.DIPS_COUNT)]
+                        if fast and v >= DIPS_MIN_VERSION else None)
+                c13 = ([sender.status_value(diag.C13_INDEX + i) for i in range(diag.C13_COUNT)]
+                       if fast and v >= C13_MIN_VERSION else None)
+                rwait = sender.status_value(diag.RWAIT_INDEX) if fast and v >= RWAIT_MIN_VERSION else None
         except transfer.TransferError as e:
             raise RuntimeError(str(e)) from e
-        self.diag = {'values': values, 'text': diag.explain(values)}
+        self.diag = {'values': values, 'stalls': stalls, 'regs': regs, 'dips': dips, 'c13': c13, 'rwait': rwait,
+                     'text': diag.explain(values, stalls, regs, dips, c13, rwait)}
         return {'ok': True, 'diag': self.diag}
 
     # ------------------------------------------------------------------ settings of the meter (settings.py)
@@ -1381,7 +1591,8 @@ class Companion:
 
     def _settings_op(self, job):
         try:
-            with self._ops('settings', wait=LINK_WAIT) as (_, client):
+            # F-1.33 on: GET / PUT on every screen (ble/bfapi.s), so the settings need no page Ld
+            with self._ops('settings', need_desk=not self._api_supported(), wait=LINK_WAIT) as (_, client):
                 sm = meter_settings.Settings(client, hunt=self._hunt_supported(), clamp=self._clamp_supported(),
                                              quiet=self._quiet_supported(),
                                              paged=self.small_pieces() and self._link_adapt_supported(),
@@ -1716,7 +1927,8 @@ class Companion:
                 'recordings': self.recordings(),
                 'derived': self.derived.snapshot(),
                 'desk': self.desk,
-                'can_leave_ld': bool(self.desk and self._leave_supported()),
+                'can_leave_ld': bool(self.desk and self._leave_possible()),
+                'meter_api': self._api_supported(),          # F-1.33 on: card and settings without showing page Ld by hand
                 'diag': dict(self.diag),
                 'offline': self.offline,
                 'link2': ({'blocks_per_s': round(1.0 / (PACE_TICKS[self.l2c['pace']] * frames.L2_TICK_S), 1),
@@ -1761,6 +1973,10 @@ class Companion:
                 return self.leave_ld()
             except transfer.TransferError as e:
                 raise RuntimeError(str(e)) from e
+        if 'where' in c:
+            return self.where()
+        if 'show_page' in c:
+            return self.show_page(c['show_page'])
         if 'update_now' in c:
             what = c['update_now'] if c['update_now'] in ('firmware', 'bootloader', 'both') else 'both'
             u = self.update
