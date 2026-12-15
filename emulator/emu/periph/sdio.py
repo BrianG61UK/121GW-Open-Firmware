@@ -64,7 +64,8 @@ state returned by FUN_080226AC): a StdPeriph style SD driver below a FatFs.  SD_
 0x80100000 | HCS until OCR bit 31, 0xFFFF tries), FUN_08022942 (CMD2, CMD3, CMD9), CLKDIV 1 (8 MHz), CMD7, FindSCR FUN_08023A8C
 (CMD16 8, CMD55, ACMD51; the FIFO is read by polling, the loop ends at STA & 0x62A), ACMD6 with 0 (1 bit).  Block read FUN_08022FCE:
 CMD16 512, DataConfig (DTIMER 0xFFFFFFFF, 512 bytes, block size 9, card to host, DPSM on) before CMD17, then MASK 0x32A, DMAEN and
-DMA2 channel 4 (FUN_08023E58); no wait function, the caller polls CMD13 until the state field is 4 (tran).  Block write FUN_08023100:
+DMA2 channel 4 (FUN_08023E58); no wait function, the caller polls CMD13 until the state field is 4 (tran).  F-1.43 (IMP-73)
+reads in ST's later order: ICR 0x7FF, receive FIFO emptied, MASK 0x32A, DMAEN and DMA2 channel 4 before CMD16.  Block write FUN_08023100:
 CMD16, CMD55 + ACMD23 (1 block), CMD25, DataConfig (host to card), MASK 0x32A, DMAEN, DMA2 channel 4 (FUN_08023DE8), then FUN_080232E0
 waits (1000 iterations each) for the DMA TC interrupt / SDIO IRQ flags, then for STA.TXACT = 0, sends CMD12 and polls CMD13.
 SDIO IRQ 45 (FUN_08023476) converts STA flags into error codes and clears them; DMA2 channel 4 IRQ 53 (FUN_08023524) sets a flag.
@@ -630,6 +631,9 @@ class SDIO(Periph):
                 return
             payload = plan.register
         else:
+            if blk == 0 and not card.multi and card.faults.get('read_stall', 0) > 0:   # test fault (emu/sdcard.py
+                card.faults['read_stall'] -= 1              # SDCard.faults): nothing is sent, the card stays in the
+                return                                      # data state until CMD12 or CMD0
             payload = card.read_block()
             if payload is None:                             # past the end of the card: the card waits for CMD12
                 return
@@ -711,6 +715,9 @@ class SDIO(Periph):
             return
         if plan.kind == 'mem' and card.multi:
             self._rx_block(sess, blk + 1, t_end)
+        elif plan.kind == 'mem' and card.faults.get('read_hang', 0) > 0:     # test fault (emu/sdcard.py SDCard.faults):
+            card.faults['read_hang'] -= 1                                   # the block is sent, the card stays in the
+            card.data_dir = None                                            # data state until CMD12 or CMD0
         else:
             card.read_end()
 

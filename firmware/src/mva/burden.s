@@ -33,7 +33,7 @@
 @            writes 0x20007CDC, 0x20007CE0, 0x20007CE4, 0x20007CE8, 0x20007CEC, 0x20007CF0, 0x20007CF4, 0x20007CF8,
 @            0x20007CFC, 0x20007D00, 0x20007D04
 @ Spec     : analysis/hy3131_modes_ac_current.md 12 (VA.5); ORIGINAL_FIRMWARE_ISSUES.md OF-29
-@ Deviation: OF-29 (mode 24: correction computed on the magnitudes and applied to the magnitude, for every range and both pf8_flag values when V and I have the same sign, and in range 2 for every sign combination; V and I of opposite signs outside range 2 keep the v2.05 result, no correction, because no table exists for them); D00 is not computed when the current is ignored (flag set), so T1[8], the word after the threshold row, is not read (v2.05 read it and discarded the result)
+@ Deviation: OF-29 (mode 24: correction computed on the magnitudes and applied to the magnitude, for every range and both pf8_flag values when V and I have the same sign, and in range 2 for every sign combination; V and I of opposite signs outside range 2 keep the v2.05 result, no correction, because no table exists for them); D00 is not computed when the current is ignored (flag set), so T1[8], the word after the threshold row, is not read and the scratch words 0x20007CF8, 0x20007CFC, 0x20007D00 are not written on that path (v2.05 wrote them and nothing read them there; OPT-09)
 @ -----------------------------------------------------------------------------
 FUNC fn_08008ED0
     push {r4, r5, r6, r7, r8, sb, sl, lr} @ 08008ED0

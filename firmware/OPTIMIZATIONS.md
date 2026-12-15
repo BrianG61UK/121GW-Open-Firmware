@@ -12,6 +12,7 @@ contents, HY3131 configuration sequence) is identical to v2.05; each is verified
 | OPT-06 | table lookups where v2.05 uses compare ladders (mode dispatch, INTE selection, rotary readers), tables equal to the ladders' cases | same result for every input; out-of-range inputs keep the v2.05 default branch | routine tests over the whole input range |
 | OPT-07 | cal.bin read-back compared against the EEPROM directly | no 1200-byte stack buffer; same result | routine test of `calbin_load` |
 | OPT-08 | calibration records read from the RAM cache | identical values (the cache is the EEPROM image, updated on every verified write); apply faster | routine tests of the loaders; scenarios |
+| OPT-09 | VA burden correction: the D00 step (v2.05 0x080090A4..0x08009122) is skipped when the current is ignored (flag r4 set, `mva_burden_correct`, burden.s:255-256) | v2.05 computed it from T1[8], the word after the threshold row, and wrote the scratch words 0x20007CF8, 0x20007CFC, 0x20007D00 that nothing reads on that path (the only reader of 0x20007D00 is 0x0800926E in the flag-clear branch, no other instruction loads the three words); va_voltage unchanged | reading of both sources (analysis/v205 build/v1i/result_followup.tsv, item A) |
 
 ## User-visible improvements (production build)
 

@@ -22,6 +22,9 @@ blocks only when their version equals it, and rebuilds each reading as the statu
   L10 page Ld with link 2 on: the card LIST and a file read (the B5 answers of ble/bftsd.s) arrive in TEXT blocks and
      equal the plain run's; no READ / STATE blocks while the page is shown; leaving the page (LEAVE): a STATE first,
      then readings again
+  L11 (P7, F-1.41) a second 0xA8 while link 2 runs (the companion sends it again when it misses the echo): blocks go
+     on (F-1.31 .. F-1.40 sent nothing at all until 0xFD), the echo of the second 0xA8 arrives in a TEXT block, a STATE
+     follows it, and a 0x90 sent after it is answered (its echo and the version frame in TEXT blocks)
 RUN LIMIT: 1 run of this script (8 boots).  The helpers are those of test_careful.py.
 """
 import os
@@ -326,6 +329,24 @@ def run_tests(image):
     d6.feed(bytes(el.ble_rx[n0:]))
     T.check('L6: blocks again, a STATE first', d6.blocks[:1] and d6.blocks[0][0] == 3 and not plain_frames(el, n0),
             repr(d6.blocks[:3]))
+
+    print('L11 a second 0xA8 while link 2 runs')
+    n0 = len(el.ble_rx)
+    el.usart2.rx_feed(C.key_frame(0xA8))
+    el.advance(3.0)
+    d11 = Decoder()
+    d11.feed(bytes(el.ble_rx[n0:]))
+    T.check('L11: blocks go on (%d bytes, %d blocks in 3 s)' % (len(el.ble_rx) - n0, len(d11.blocks)),
+            len(d11.blocks) >= 10, repr(d11.blocks[:3]))
+    T.check('L11: the echo of 0xA8 in a TEXT block', C.key_frame(0xA8) in bytes(d11.text), bytes(d11.text).hex())
+    T.check('L11: a STATE among the blocks', any(b[0] == 3 for b in d11.blocks), repr(d11.blocks[:6]))
+    n0 = len(el.ble_rx)
+    el.usart2.rx_feed(C.key_frame(0x90))
+    el.advance(2.0)
+    d11b = Decoder()
+    d11b.feed(bytes(el.ble_rx[n0:]))
+    T.check('L11: 0x90 afterwards: its echo and the version frame in TEXT blocks',
+            C.key_frame(0x90) in bytes(d11b.text) and b'\xF6' in bytes(d11b.text), bytes(d11b.text).hex())
 
     print('L7 Bluetooth off and on')
     T.long_press(el, 'PEAK')

@@ -40,6 +40,12 @@ FUNC fn_0801C522
     bl power_down_peripherals               @ 0x0801C524
     bl fn_0801C92E                          @ timers off (0x0801C528)
     bl fn_0801C9A4                          @ PVD off (0x0801C52C)
+    .if !SD_READ_ONLY
+    bl sd_pv_drop                           @ D5 / D5b (F-1.42): any supply watch ended uncounted (an open idle window,
+                                            @ a sector armed when sys_fault_safe came): EXTI line 16 (PVD) off with its
+                                            @ pending bit and NVIC IRQ 1 pending cleared, so that nothing ends the STOP
+                                            @ wait of fn_080207CC at once (it waits for EXTI_PR & EXTI_IMR)
+    .endif
     bl fn_0801C9AE                          @ ULP, minimal clocks (0x0801C530)
     bl fn_0801C9D8                          @ SysTick off, CWUF (0x0801C534)
     bl fn_0801FD1C                          @ RCC to reset configuration (0x0801C538)

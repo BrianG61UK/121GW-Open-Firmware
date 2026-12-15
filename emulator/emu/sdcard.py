@@ -200,6 +200,7 @@ class SDCard:
         self.reads = 0                  # statistics: 512-byte blocks read / written
         self.writes = 0
         self.log = []                   # (text) protocol events for the host model to forward
+        self.cmd13_in_data = 0          # D8b: CMD13 received while the card was in the data state (sending a block)
         self.power_up()
 
     # ------------------------------------------------------------ power
@@ -222,8 +223,19 @@ class SDCard:
         self.wr_failed = False          # a block of the running CMD25 had a CRC error: later blocks are ignored (PLS 2.00 4.3.4)
         # test faults (scripts only, never set by the UI): the next n data blocks are disturbed on the bus as by line noise:
         # 'write_crc' the card sees a CRC error in a block it receives (negative CRC status token, nothing written),
-        # 'read_crc' the CRC16 the host receives after a block the card sends does not match (DCRCFAIL at the host)
-        self.faults = {'write_crc': 0, 'read_crc': 0, 'write_slow': 0}
+        # 'read_crc' the CRC16 the host receives after a block the card sends does not match (DCRCFAIL at the host),
+        # 'read_stall' the card takes a single-block read (state data) but sends nothing until CMD12 or CMD0 (a meter,
+        # 2026-12-13: a 128 GB card answered CMD13 with state data for 2.68 s after CMD17),
+        # 'stop_ignored' the card answers CMD12 in the data state but stays in it (D3: a stall that CMD12 does not end),
+        # 'read_refused' the card answers CMD17 with ADDRESS_OUT_OF_RANGE and sends nothing, as for an address past its
+        # end (D6: the error answer path of sd_read_block),
+        # 'status_err' the next n CMD13 answers carry ERROR (bit 19, cleared by the read like every C bit; D8: the
+        # firmware's CMD13 polling capture),
+        # 'read_hang' the card sends a single memory block completely (good CRC; register reads such as the SCR are not
+        # taken) and stays in the data state until CMD12 or CMD0 (emu/periph/sdio.py _rx_block_end; D8: a meter, 2026-12-15, F-1.44: the host's side of the block done, CMD13 answered state data 65535+
+        # times, CMD12 answered in state data)
+        self.faults = {'write_crc': 0, 'read_crc': 0, 'write_slow': 0, 'read_stall': 0, 'stop_ignored': 0,
+                       'read_refused': 0, 'status_err': 0, 'read_hang': 0}
         self.write_slow_us = 900000.0   # test fault 'write_slow': busy time of such a block (longer than the firmware's 600 ms wait)
         self.b_bits = 0                 # status bits of type B (COM_CRC_ERROR, ILLEGAL_COMMAND): reported once
         self.c_bits = 0                 # status bits of type C (cleared by read)
@@ -415,6 +427,9 @@ class SDCard:
             return Reply(136, r2_frame(self.csd if i == 9 else self.cid))
         if i == 12:                                                  # STOP_TRANSMISSION
             if st == DATA:
+                if self.faults.get('stop_ignored', 0) > 0:           # test fault: answered, but the card stays in data
+                    self.faults['stop_ignored'] -= 1
+                    return Reply(48, short_frame(12, self._status(st, False)))
                 self.state = TRAN
                 self.data_dir = None
                 return Reply(48, short_frame(12, self._status(st, False)), stop_data=True)
@@ -429,6 +444,11 @@ class SDCard:
                 return self._illegal()
             if rca_arg != self.rca:
                 return None
+            if st == DATA:
+                self.cmd13_in_data += 1
+            if self.faults.get('status_err', 0) > 0:                 # test fault (see self.faults)
+                self.faults['status_err'] -= 1
+                return self._r1(13, st, False, S_ERROR)
             return self._r1(13, st, False)
         if i == 15:                                                  # GO_INACTIVE_STATE
             if st not in (STBY, TRAN, DATA, RCV, PRG, DIS):
@@ -448,6 +468,9 @@ class SDCard:
             if st != TRAN:
                 return self._illegal()
             if arg >= self.blocks:                                   # block address (SDHC, PLS 2.00 4.3.14)
+                return self._r1(i, st, False, S_OUT_OF_RANGE)
+            if i == 17 and self.faults.get('read_refused', 0) > 0:  # test fault (see self.faults)
+                self.faults['read_refused'] -= 1
                 return self._r1(i, st, False, S_OUT_OF_RANGE)
             r = self._r1(i, st, False)
             self.state = DATA

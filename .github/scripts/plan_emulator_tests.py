@@ -77,6 +77,10 @@ SCRIPTS = {
     'test_heartbeat.py': CAREFUL,
     'test_power_pairs.py': ['firmware/src/cal/', 'firmware/src/pwr/', 'firmware/src/ui/'],
     'test_link2.py': CAREFUL,
+    # the idle gap after each byte to the Bluetooth module (E1g, F-1.46): TIM10 one-shot, TXE / TC interrupts
+    'test_ble_gap.py': VERSION + BT + ['emulator/scripts/test_ble_gap.py'],
+    # card read stalls, their recovery and diagnosis (F-1.39 .. F-1.45): STATUS 56 .. 116, the supply watch (brd/)
+    'test_sd_read_stall.py': CARD + ['firmware/src/ble/bft.s', 'firmware/src/brd/', 'emulator/scripts/test_sd_read_stall.py'],
     'test_packed.py': FILES + ['emulator/tools/zdyn.py', 'firmware/src/sys/zdef.s', 'firmware/src/sys/zinf.s'],
     # the firmware update over page Ld (first install of the two-part bootloader, meters on EEVblog's bootloader):
     # ble/bft.s writes the file to the card (sd, ff16), the helper btft.py and the card image tools

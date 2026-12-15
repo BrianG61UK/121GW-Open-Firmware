@@ -45,6 +45,11 @@
     .equ BLE_TX_BLOCK,  3               @ IMP-62: a link 2 block (l2_blk) being transmitted
     .equ L2_BLK_LEN,    20              @ IMP-62: block length (ble/link2.s)
     .equ BLE_SWS_HSE,   0x08            @ RCC_CFGR SWS = 10b: HSE is the system clock (RM0038 6.3.3)
+    @ E1g byte gap (design.md "E1g revised 2"): TIM10 counts PCLK2 = MSI 4194304 Hz / (PSC + 1) = 1048576 Hz; one pulse
+    @ of ARR + 1 = 598 counts = 570.3 us of idle line after each byte (one 11-bit character at 19200 baud is 572.9 us).
+    @ Nothing is sent off MSI (NF-04), so the clock is MSI whenever a gap runs.
+    .equ BLE_GAP_PSC,   3
+    .equ BLE_GAP_ARR,   597
 
     .section .bss_port.ble, "aw", %nobits
     .balign 4
@@ -124,7 +129,30 @@ FUNC ble_link_reset
     strb r0, [r1]                           @ no command waiting (v2.05 0x20008030)
     ldr r1, =l2_blk_ready
     strb r0, [r1]                           @ IMP-62: no block pending
-    msr primask, r3                         @ restore the interrupt mask
+    @ E1g: no byte gap may outlive the reset.  Each register is written only while its clock is on (at the init call
+    @ the clocks are still off and the blocks are in their reset state; a write to a gated block is lost).
+    ldr r1, =RCC_APB1ENR
+    ldr r0, [r1]
+    tst r0, #RCC_APB1_USART2
+    beq 3f                                  @ USART2 clock off: CR1 is at its reset value or unreachable
+    ldr r1, =USART2_BASE
+    ldrh r0, [r1, #USART_CR1]
+    bic r0, r0, #USART_CR1_TCIE             @ no transmission-complete interrupt (the next gap would start)
+    strh r0, [r1, #USART_CR1]
+3:  ldr r1, =RCC_APB2ENR
+    ldr r0, [r1]
+    tst r0, #RCC_APB2_TIM10
+    beq 4f                                  @ TIM10 clock off: nothing runs
+    ldr r1, =TIM10_BASE
+    ldrh r0, [r1, #TIM_CR1]
+    bic r0, r0, #TIM_CR1_CEN
+    strh r0, [r1, #TIM_CR1]                 @ a running gap stops
+    movw r0, #0xFFFE
+    strh r0, [r1, #TIM_SR]                  @ UIF cleared (rc_w0: 0 clears, 1 leaves)
+    ldr r1, =NVIC_ICPR0
+    mov r0, #(1 << TIM10_IRQ)
+    str r0, [r1]                            @ and a pending TIM10 interrupt is dropped
+4:  msr primask, r3                         @ restore the interrupt mask
     push {lr}
     bl l2_off                               @ IMP-62: status frames until the companion asks again
     pop {pc}
@@ -179,16 +207,48 @@ FUNC ble_tx_kick
     cmp r0, r1
     beq .Lkick_ret                          @ queue empty: nothing to send
 .Lkick_go:
+    bl ble_txeie_on_unless_gap              @ TXE interrupt on, unless a byte gap (E1g) runs
+.Lkick_ret:
+    pop {r4, pc}
+ENDFUNC ble_tx_kick
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ ble_txeie_on_unless_gap - turn the TXE interrupt on unless a byte gap is in progress (E1g)
+@ Replaces : nothing in v2.05 (new, E1g; the CR1 write was the end of ble_tx_kick)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, flags
+@ Context  : ISR-safe (ble_tx_kick from main and from the TIM2 handler).  Reads and write are done with interrupts
+@            masked, so no interrupt can send a byte between the checks and the CR1 write (critique of E1g revised,
+@            M1: a kick read "no gap" in main, the TIM2 kick sent byte 0, main then set TXEIE: back to back).
+@ Spec     : design.md "E1g revised 2"; RM0038 27.6.4 (USART_CR1 TCIE, TXEIE), 18.5.1 / 18.5.4 (TIM10 CR1.CEN,
+@            SR.UIF)
+@ Note     : A byte still finishing (CR1.TCIE), a gap running (TIM10 CR1.CEN) or a gap that ended and is not yet
+@            handled (TIM10 SR.UIF; one-pulse mode has already cleared CEN) leave TXEIE off: ble_tim10_isr sets it
+@            when the gap is over.  TIM10's clock is on whenever ble_usart_on = 1 (usart2_init_19200_pf15_high sets
+@            it up first), and ble_tx_kick calls this only then.
+@ -----------------------------------------------------------------------------
+FUNC ble_txeie_on_unless_gap
     mrs r3, primask                         @ read-modify-write of CR1 is shared with the USART2 handler
     cpsid i
     ldr r2, =USART2_BASE
     ldrh r0, [r2, #USART_CR1]
+    tst r0, #USART_CR1_TCIE
+    bne 1f                                  @ the byte just sent has not left the line yet
+    ldr r1, =TIM10_BASE
+    ldrh r2, [r1, #TIM_CR1]
+    tst r2, #TIM_CR1_CEN
+    bne 1f                                  @ a gap runs
+    ldrh r2, [r1, #TIM_SR]
+    tst r2, #TIM_SR_UIF
+    bne 1f                                  @ a gap ended, its interrupt is still to run
+    ldr r2, =USART2_BASE
     orr r0, r0, #USART_CR1_TXEIE            @ TXE interrupt on
     strh r0, [r2, #USART_CR1]
-    msr primask, r3
-.Lkick_ret:
-    pop {r4, pc}
-ENDFUNC ble_tx_kick
+1:  msr primask, r3
+    bx lr
+ENDFUNC ble_txeie_on_unless_gap
     .ltorg
 
 @ -----------------------------------------------------------------------------
@@ -422,7 +482,14 @@ FUNC ble_tx_pump
 .Lpump_send:
     mov r0, r4                              @ USART2
     bl fn_0800D170                          @ send r1 (bounded wait for TXE)
-    pop {r4, r5, pc}
+    cbz r0, 1f                              @ not sent: TXEIE stays on and the byte is tried again (as before E1g)
+    @ E1g: the next byte waits for the end of this one plus the gap.  TXE interrupt off, transmission-complete
+    @ interrupt on; ble_usart2_isr starts the TIM10 gap at TC and ble_tim10_isr turns TXEIE on again.
+    ldrh r0, [r4, #USART_CR1]
+    bic r0, r0, #USART_CR1_TXEIE
+    orr r0, r0, #USART_CR1_TCIE
+    strh r0, [r4, #USART_CR1]
+1:  pop {r4, r5, pc}
 ENDFUNC ble_tx_pump
     .ltorg
 
@@ -456,7 +523,22 @@ FUNC ble_usart2_isr
     ldr r4, =USART2_BASE
     ldrh r0, [r4, #USART_SR]
     ldrh r1, [r4, #USART_CR1]
-    tst r0, #USART_SR_TXE
+    @ E1g: TC on the entry values (r0 = SR, r1 = CR1).  TCIE and TXEIE are never on together (the pump sets TCIE with
+    @ TXEIE off; the kick and ble_tim10_isr set TXEIE only with TCIE off), so at most one of the two branches runs and
+    @ the gap never starts at a DR write.  TC itself stays set: TCIE off silences it, and the pump's SR read and DR
+    @ write of the next byte clear it (RM0038 27.6.1).
+    tst r0, #USART_SR_TC
+    beq 1f
+    tst r1, #USART_CR1_TCIE
+    beq 1f
+    ldrh r2, [r4, #USART_CR1]
+    bic r2, r2, #USART_CR1_TCIE
+    strh r2, [r4, #USART_CR1]               @ the byte has left the line: TC interrupt off
+    ldr r2, =TIM10_BASE
+    ldrh r3, [r2, #TIM_CR1]
+    orr r3, r3, #TIM_CR1_CEN
+    strh r3, [r2, #TIM_CR1]                 @ the one-shot gap starts (ble_tim10_isr at its end)
+1:  tst r0, #USART_SR_TXE
     beq .Lisr_rx                            @ TXE not set
     tst r1, #USART_CR1_TXEIE
     beq .Lisr_rx                            @ TXE interrupt not enabled
@@ -633,6 +715,37 @@ ENDFUNC ble_usart2_isr
     .ltorg
 
 @ -----------------------------------------------------------------------------
+@ ble_tim10_isr - TIM10 interrupt: the idle gap after a byte to the BLE112 is over, the next byte may go
+@ Replaces : nothing in v2.05 (IRQ 26 was the fault loop 0x080292E0; new, E1g)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r2, flags (AAPCS: an exception handler may use r0-r3, r12)
+@ Context  : TIM10 interrupt (priority 0 as every IRQ, sys_nvic_init: it never nests with USART2 or TIM2)
+@ Spec     : design.md "E1g revised 2" and its critique (m5); RM0038 18.5.4 (TIMx_SR.UIF, rc_w0)
+@ Note     : TXEIE is set only when UIF is set (a spurious entry with TCIE on would otherwise put TXEIE and TCIE on
+@            together) and only while the link is up.  The pump then sends the next byte at once (TXE is 1: the
+@            previous byte left the line before the gap started).  If the UIF clear has not reached TIM10 when the
+@            handler returns, the interrupt is taken again, finds UIF = 0 and returns.
+@ -----------------------------------------------------------------------------
+FUNC ble_tim10_isr
+    ldr r2, =TIM10_BASE
+    ldrh r0, [r2, #TIM_SR]
+    tst r0, #TIM_SR_UIF
+    beq 1f                                  @ not the end of a gap: nothing to do
+    movw r0, #0xFFFE
+    strh r0, [r2, #TIM_SR]                  @ UIF cleared (rc_w0)
+    ldr r0, =ble_usart_on
+    ldrb r0, [r0]
+    cbz r0, 1f                              @ link down: no transmission
+    ldr r2, =USART2_BASE
+    ldrh r0, [r2, #USART_CR1]
+    orr r0, r0, #USART_CR1_TXEIE            @ the pump sends the next byte or stops
+    strh r0, [r2, #USART_CR1]
+1:  bx lr
+ENDFUNC ble_tim10_isr
+    .ltorg
+
+@ -----------------------------------------------------------------------------
 @ usart2_init_19200_pf15_high - power the BLE module and start USART2 at 19200 baud, 8N1
 @ Replaces : 0x0801C390 usart2_init_19200_pf15_high (v2.05)
 @ In       : -
@@ -689,6 +802,10 @@ FUNC usart2_init_19200_pf15_high
     movw r1, #0x727
     ldr.w r0, =USART2_BASE
     bl fn_0801CC08                       @ TXE interrupt off (USART_Init keeps a stale TXEIE of an earlier session)
+    ldr.w r2, =USART2_BASE
+    ldrh r0, [r2, #USART_CR1]
+    bic r0, r0, #USART_CR1_TCIE
+    strh r0, [r2, #USART_CR1]               @ E1g: TC interrupt off as well (USART_Init keeps CR1 bit 6, usart.s fn_0801CAEC)
     movs r1, #0x1                           @ 0801C41C
     ldr.w r0, =USART2_BASE                  @ 0801C41E
     bl fn_0801CBDC                          @ 0801C422  USART_Cmd [r1=1]
@@ -698,6 +815,32 @@ FUNC usart2_init_19200_pf15_high
     bl fn_0801CC08                          @ 0801C430  USART_ITConfig [r1=1317 (0x525), r2=1]
     movs r0, #0x26                          @ 0801C434
     bl fn_0801BE60                          @ 0801C436  NVIC_EnableIRQ-style call, r0 = IRQ number [r0=38 (0x26)]
+    @ E1g: TIM10, the one-shot idle gap after each byte to the module, set up before the link is marked up (a kick may
+    @ follow at once).  One-pulse mode (CEN cleared at the update), URS (only the overflow sets UIF), PSC / ARR from
+    @ BLE_GAP_PSC / BLE_GAP_ARR, UG loads PSC (it is preloaded, RM0038 18.5.9) and resets CNT without an interrupt.
+    movs r1, #1
+    movs r0, #RCC_APB2_TIM10
+    bl fn_0801FF9E                          @ RCC_APB2PeriphClockCmd: TIM10 clock on
+    ldr r1, =RCC_APB2ENR
+    ldr r0, [r1]                            @ read back: the enable has reached the bus before TIM10 is written
+    ldr r2, =TIM10_BASE
+    movs r0, #(TIM_CR1_OPM | TIM_CR1_URS)
+    strh r0, [r2, #TIM_CR1]                 @ stopped, one-pulse, update only on overflow
+    movs r0, #BLE_GAP_PSC
+    strh r0, [r2, #TIM_PSC]
+    movw r0, #BLE_GAP_ARR
+    strh r0, [r2, #TIM_ARR]
+    movs r0, #TIM_EGR_UG
+    strh r0, [r2, #TIM_EGR]                 @ PSC loaded, CNT = 0
+    movw r0, #0xFFFE
+    strh r0, [r2, #TIM_SR]                  @ UIF cleared (rc_w0)
+    movs r0, #TIM_DIER_UIE
+    strh r0, [r2, #TIM_DIER]                @ update interrupt on
+    ldr r1, =NVIC_ICPR0
+    mov r0, #(1 << TIM10_IRQ)
+    str r0, [r1]                            @ no stale TIM10 interrupt pending
+    movs r0, #TIM10_IRQ
+    bl fn_0801BE60                          @ NVIC: IRQ 26 on (priority 0 from sys_nvic_init)
     movs r0, #1
     ldr r1, =ble_usart_on
     strb r0, [r1]                        @ the link is up: the handlers may transmit and receive
@@ -742,6 +885,9 @@ FUNC usart2_deinit_pf15_low
     movs r1, #0x0                           @ 0801C972
     movs r0, #0x20000                       @ 0801C974
     bl fn_0801FFBC                          @ 0801C978  RCC_APB1PeriphClockCmd, r0 = peripheral mask, r1 = enable [r0=0x20000, r1=0]
+    movs r1, #0
+    movs r0, #RCC_APB2_TIM10
+    bl fn_0801FF9E                          @ E1g: TIM10 clock off (ble_link_reset above stopped it and its interrupt)
     pop {r0, pc}                            @ 0801C97C
 ENDFUNC usart2_deinit_pf15_low
     .ltorg

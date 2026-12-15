@@ -202,6 +202,8 @@ class Emulator:
             self.exti.attach_gpio(port)
         # an EXTI event pulse is the external event signal that sets the WFE event register (PM0056 2.5.3)
         self.exti.event_hook = lambda mask: setattr(m, 'event_reg', True)
+        # the PVD output is EXTI line 16 (RM0038 10.2.5); PVDO = 1 when VDD is below the PLS level (5.4.2)
+        self.pwr.pvd_callback = lambda below: self.exti.line_input(16, below)
         # internal RTC (RTC_AF1 = PC13) and the external NJU6350 (CE PC13, CLK PB6, DATA PB7; schematic nets
         # RTC_CE, EE_CLK, EE_DO)
         self.rtc = RTC(self.exti)
@@ -225,6 +227,11 @@ class Emulator:
         self.tim11 = Tim11()               # MSI measurement against HSE_RTC (firmware IMP-46)
         m.add_periph(0x40011000, 0x400, self.tim11)
         self.rcc.reset_hooks.setdefault('TIM11', []).append(self.tim11.reset)
+        # TIM10 (general-purpose timer on APB2, RM0038 0x4001 0C00, IRQ 26): the one-shot idle gap after each byte to
+        # the BLE112 (firmware ble/usart.s, design E1g)
+        self.tim10 = Tim(0x40010C00, 26, 'TIM10', apb=2)
+        m.add_periph(0x40010C00, 0x400, self.tim10)
+        self.rcc.reset_hooks.setdefault('TIM10', []).append(self.tim10.reset)
         self.usart2 = USART(0x40004400, 38, 'USART2')
         m.add_periph(0x40004400, 0x400, self.usart2)
         # ADC: PA5 = battery sense, PA4 = thermistor (firmware: adc_ch5_process / adc_ch4_process).

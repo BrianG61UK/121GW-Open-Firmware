@@ -116,17 +116,32 @@ ENDFUNC l2_tick
 
 @ -----------------------------------------------------------------------------
 @ l2_request - key code 0xA8: link 2 wanted; starts in l2_step once the echo is out
-@ Context  : main (ble/commands.s); Clobbers r0, r1
-@ RAM      : writes l2_want, l2_req, hb_on (IMP-56: the watch frees the meter if the companion vanishes)
+@ Context  : main (ble/commands.s); Clobbers r0-r2
+@ RAM      : reads l2_on; writes l2_want, l2_req (only while link 2 is off), l2_state_due (only while it is on), hb_on
+@            (IMP-56: the watch frees the meter if the companion vanishes)
+@ Note     : P7 (F-1.41): a 0xA8 while link 2 already runs only asks for a STATE block next (the 121GW Companion
+@            starts a new link 2 decoder at each connection, its meter121/link.py new_connection); its echo leaves in a
+@            TEXT block (l2_build_text) as any answer does.  Setting l2_req there would make l2_step wait for an empty
+@            answer queue before l2_start, but while link 2 runs only l2_build_text (after that wait) empties the
+@            queue: no block and no byte would go out until 0xFD (l2_off).  Interrupts masked: a 0xFD (l2_off in the
+@            receive interrupt) cannot fall between the test and the stores (pattern of l2_start).
 @ -----------------------------------------------------------------------------
 FUNC l2_request
+    mrs r2, primask
+    cpsid i
     movs r0, #1
     ldr r1, =l2_want
     strb r0, [r1]
-    ldr r1, =l2_req
-    strb r0, [r1]
     ldr r1, =hb_on
     strb r0, [r1]
+    ldr r1, =l2_on
+    ldrb r1, [r1]
+    cmp r1, #0
+    ite eq
+    ldreq r1, =l2_req                       @ link 2 off: started in l2_step once the echo is out
+    ldrne r1, =l2_state_due                 @ link 2 on: a STATE block next, nothing restarted
+    strb r0, [r1]
+    msr primask, r2
     bx lr
 ENDFUNC l2_request
 

@@ -61,7 +61,7 @@ sys_vector_table:
     .word brd_exti_isr                      @ IRQ 23 EXTI9_5        v2.05 0x0802494C
     .word sys_fault_safe                    @ IRQ 24 LCD            v2.05 0x080292D8 b .
     .word sys_fault_safe                    @ IRQ 25 TIM9           v2.05 0x080292DC b .
-    .word sys_fault_safe                    @ IRQ 26 TIM10          v2.05 0x080292E0 b .
+    .word ble_tim10_isr                     @ IRQ 26 TIM10          v2.05 0x080292E0 b .; E1g byte gap (ble/usart.s)
     .word sys_fault_safe                    @ IRQ 27 TIM11          v2.05 0x080292E4 b .
     .word sys_tim2_isr                      @ IRQ 28 TIM2           v2.05 0x0802428C
     .word bzb_tim3_isr                      @ IRQ 29 TIM3           v2.05 0x08024722

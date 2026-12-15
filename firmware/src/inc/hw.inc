@@ -107,6 +107,7 @@
     .equ RCC_APB2_ADC1,       0x00000200
     .equ RCC_APB2_SDIO,       0x00000800
     .equ RCC_APB2_TIM11,      0x00000010      @ TIM11EN, bit 4 (6.3.9, rm0038.txt:8136; IMP-46)
+    .equ RCC_APB2_TIM10,      0x00000008      @ TIM10EN, bit 3 (6.3.9, rm0038.txt:8148; E1g byte gap, ble/usart.s)
 
     @ RCC_APB1ENR (6.3.10)
     .equ RCC_APB1_TIM2,       0x00000001
@@ -280,6 +281,15 @@
     .equ TIM_DIER_UIE,        0x0001
     .equ TIM_SR_UIF,          0x0001
     .equ TIM_EGR_UG,          0x0001
+    .equ TIM_CR1_URS,         0x0004          @ bit 2: only an overflow sets UIF, not UG (rm0038.txt:27322)
+    .equ TIM_CR1_OPM,         0x0008          @ bit 3: one-pulse mode, CEN cleared at the update (rm0038.txt:27319)
+
+@ -----------------------------------------------------------------------------
+@ TIM10 (RM0038 18.5; base 0x40010C00, APB2, IRQ 26), used only by ble/usart.s: the one-shot idle gap after each byte
+@ sent to the BLE112 (E1g)
+@ -----------------------------------------------------------------------------
+    .equ TIM10_BASE,          0x40010C00      @ rm0038.txt:2282
+    .equ TIM10_IRQ,           26              @ rm0038.txt:12796 (vector 0x0000_00A8)
 
 @ -----------------------------------------------------------------------------
 @ TIM11 (RM0038 18.5; base 0x40011000, APB2), used only by sys/msical.s (IMP-46) to measure MSI against HSE_RTC
@@ -349,6 +359,7 @@
     .equ USART_CR1_RE,        0x0004
     .equ USART_CR1_TE,        0x0008
     .equ USART_CR1_RXNEIE,    0x0020
+    .equ USART_CR1_TCIE,      0x0040          @ bit 6: transmission complete interrupt (rm0038.txt:41386)
     .equ USART_CR1_TXEIE,     0x0080
     .equ USART_CR1_UE,        0x2000
 

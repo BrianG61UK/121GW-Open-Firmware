@@ -831,7 +831,161 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   byte, HOLD, REL, the page and its saves with the whole EEPROM compared, the log file), `test_bft_settings.py`, `test_setup_walks.py`,
   `test_meter_api.py`.
 
-## 3. EEPROM bytes the features need
+### 2.42 Card reads: end flags kept, read stalls ended and retried (implemented, IMP-69, F-1.39 and bootloader B-1.18)
+- Found (owner 2026-12-13, a meter with the BLE112 module, a 128 GB SDXC card with one 8 GB FAT32 partition): a download
+  of EEVBlog.bin (185776 bytes) over page Ld stopped after 64 KB; the meter's STATUS values showed the card answering
+  CMD13 with 0x00000B00 (state data, READY_FOR_DATA) for the whole poll of 268 ticks of 10 ms, then FatFs result 1.  A
+  second download of the same file worked, and STATUS 12 (reads taken on the hardware counters) went from 3 to 10.
+- Cause of STATUS 12 (proven in the emulator): `disk_read` polls CMD13 after each block; `sd_send_status` (port of v2.05
+  0x08023408) cleared SDIO_ICR 0x5FF after the answer, which includes DATAEND and DBCKEND, so when the SDIO interrupt
+  (IRQ45) had not yet run, the flags it reads were gone, the end wait ran out and the block was taken on the hardware
+  counters.  With IRQ45 held back by 0 / 40 / 300 / 3000 cycles in the emulator, STATUS 12 counted 0 / 4 / 19 / 21.
+  Fix: CMD13 clears only the command flags (mask 0xC5, `sd_cmd_resp1_keep`); every DPSM start already clears 0x5FF first.
+- The stall itself (the card stays in the data state): its cause on the card side is not known.  `disk_read` now ends
+  such a read once per sector: all SDIO interrupt sources masked, DPSM and DMA2 channel 4 off, the receive FIFO emptied,
+  CMD12, the flags and IRQ45 pending cleared, CMD13 polled to the transfer state, then the sector is read again.  A
+  second stall of the same sector fails the read as before (0x101, FatFs result 1).  Counter: `sd_dg_stop`, page Ld
+  STATUS 56 (BFT_DIAG_N 57; in the HY_DIAG build, whose own values keep 56 .. 167, STATUS 168 and BFT_DIAG_N 169).  `sd_stop_transfer` is
+  now assembled in the read-only build too, so the bootloader's card reads (B-1.18) get the same recovery.
+- Calibration, serial and options: nothing here writes the EEPROM; only SDIO, DMA2 channel 4 and NVIC registers.
+- Test: emulator `test_sd_read_stall.py` (R1 IRQ45 held back 300 cycles: an 8192-byte READ with STATUS 12 unchanged;
+  R2 one stall: the READ works, STATUS 56 0 -> 1, STATUS 2 unchanged; R3 two stalls of one sector: the READ fails,
+  STATUS 2 + 1, the next READ works; R4 the data EEPROM unchanged).  F-1.38 fails R1 (STATUS 12 0 -> 18) and R2.
+- Meter test (owner's meter, F-1.39, the same card, 2026-12-13): download 1 of EEVBlog.bin correct with STATUS 2 / 12 /
+  56 = 0 / 0 / 0 (the end flag fix works on the meter: F-1.38 had 3 -> 10 on STATUS 12).  Download 2 failed after 400 s:
+  STATUS 2 = 1, 3 = 0x101, 56 = 1, the stall's state (values 7..11): no data end, no DMA end, CNDTR 128, DCOUNT 512 (no
+  byte of the block arrived), card 0x00000B00 for 267 ticks.  So the stall recovery did not carry that read through;
+  which of the two 0x101 paths ended it (the retried sector stalled again, or the card did not come back to the transfer
+  state after CMD12) is not recorded in F-1.39.  F-1.40 gives the two paths their own codes and records the SDIO
+  registers at the stall (IMP-70).
+
+### 2.43 Card read stall diagnosis (implemented, IMP-70, F-1.40; the bootloader B-1.18 unchanged)
+- Why: the meter test of 2.42 ended a download with 0x101, and F-1.39 writes 0x101 on two paths: the retried sector
+  stalled again, or the card did not come back to the transfer state after CMD12.  What the SDIO block did at the stall
+  (data path armed, interrupt sources, clock and bus width) was not recorded.
+- Change (production build only; `.if !SD_READ_ONLY` in `sd/diskio.s`, so the bootloader image is the same, sha256
+  checked after make): the CMD13 poll after CMD12 that runs out writes reason 4 (STATUS 3 reads 0x0401, the op in its
+  low byte); 0x101 (STATUS 3 0x0101) is now only the second stall of a sector.  At each stall, before the abort,
+  `sd_dg_stall_regs` keeps the low 16 bits of SDIO_POWER, CLKCR, DCTRL, DLEN, STA, FIFOCNT, MASK, the high 16 bits of
+  DTIMER and DMA2 channel 4 CCR; `sd_read_abort` keeps the CMD12 result of `sd_stop_transfer` (0 answered, 1 CRC,
+  3 no answer, 0x10 wrong index), SDIO_RESPCMD and SDIO_RESP1 after it.  Page Ld STATUS 57 .. 69 in that order
+  (BFT_DIAG_N 70; HY_DIAG build 169 .. 181, 182).  A second stall of the same sector replaces the values of the first.
+  No register with a read side effect is read (SDIO_FIFO is not).
+- Calibration, serial and options: register reads and halfword stores into `.bss_port.sddiag` (zeroed at reset), no
+  EEPROM path.
+- Companion: the diagnosis report names reason 4 and shows STATUS 57 .. 69 (F-1.40 and newer); iPhone and Android
+  name reason 4.
+- Test: emulator `test_sd_read_stall.py`: R2 checks the stall values (SDIO_POWER 3, DCTRL 0x9B, DLEN 512, no data
+  error flag, DMA channel enabled; CMD12 error 0, RESPCMD 12, R1 state data); R3 STATUS 3 = 0x0101; R5 (card fault
+  `stop_ignored`: the card answers CMD12 but stays in the data state) STATUS 3 = 0x0401.  The same build with only the
+  reason 4 branch removed fails R5 (0x0101).
+
+### 2.44 Link 2: a second 0xA8 no longer stops the meter's transmission (implemented, IMP-71, F-1.41)
+- Found (owner's meter, F-1.40, companion 1.3.11, 2026-12-13): right after a firmware update the companion switched link
+  2 on, missed the echo of 0xA8 and sent 0xA8 again; from then on the meter sent no byte at all, also to the
+  companion's next connection, until a clean disconnect (0xFD).  Emulator: after the second 0xA8, 0 bytes in 5 s.
+- Cause (`ble/link2.s`): `l2_request` set `l2_req` also while link 2 was on; `l2_step` then waited for an empty answer
+  queue before `l2_start`, but while link 2 runs only `l2_build_text`, after that wait, empties the queue.  No block,
+  no byte, for ever; 0xFE kept the meter's watch fed, so it never reset the module; only `l2_off` (0xFD, Bluetooth off
+  and on) ended it.  Firmware F-1.31 to F-1.40.
+- Fix: `l2_request` with the interrupts masked: link 2 off as before (`l2_req`); link 2 on: only `l2_state_due` (a
+  STATE block next, for a companion with a new decoder), the echo leaves in a TEXT block as any answer.
+- Companion 1.3.11, iPhone and Android apps: 0xA8 is sent again only when plain status frames show that the meter's
+  link 2 is off, never while link 2 blocks arrive or when nothing arrives; the dead-link reconnect sends 0xFD first,
+  which frees a meter with F-1.31 to F-1.40 caught in the state.
+- Calibration, serial and options: not touched (link 2 RAM bytes only).
+- Test: emulator `test_link2.py` L11: a second 0xA8 while link 2 runs: 21 blocks in 3 s, its echo in a TEXT block, a
+  STATE, then a 0x90 answered; the F-1.40 link code fails L11 (0 bytes in 3 s).  Companion tests: no second 0xA8 while
+  blocks arrive, a second 0xA8 when plain frames show the first was lost, none into silence; 0xFD before the dead-link
+  reconnect, none on page Ld or in the bootloader.
+
+### 2.45 Supply dip counter (implemented, IMP-72, F-1.42; the bootloader B-1.18 unchanged)
+- Found (owner's meters, 2026-12-13): the read stalls of F-1.38 .. F-1.41 follow one 128 GB card in the meter with the
+  old Bluetooth module (BLE112); the owner reports that the newer revision does not show them.  The card's supply VDD_P
+  (CN4 pin 4) is the output of U2 NJU7200U33 through R10 (0 ohm), shared with the MCU and, through Q7, the Bluetooth
+  module.  On the rail (121GW_circuit_diagram.pdf): C116 100 nF at the card, C10 10 uF and C11 100 nF at U2's output,
+  the MCU's 100 nF capacitors (C35, C36, C89, C90 among them); U2's input is B+ (the 6 V battery) with C8 10 uF and C9
+  100 nF.  The NJU7200 is rated for 15 mA output current (Nisshinbo product page; 100 mA is its absolute maximum, not
+  an operating rating); its +3.3 V table gives load regulation only from 1 to 20 mA (at most 120 mV) and a dropout of
+  0.33 V typical, 0.80 V maximum at 10 mA; an SD card may draw up to 150 mA while reading (a card maker's datasheet).
+  No scope is at hand, so nobody has seen the supply during a stall.  F-1.42 counted no dip (2.46).
+- What the meter counts (`sd/diskio.s`, production build only): the PVD of the MCU compares VDD_P with one of three
+  levels (PLS 2.7 / 2.9 / 3.1 V, RM0038 5.4.1; datasheet typical falling thresholds 2.64 / 2.83 / 3.05 V), rotated
+  from one sector or window to the next.  A dip is EXTI line 16's pending bit (a fall below the level) or PVDO at the
+  start or end.  Six categories: card read, card write, and 1 s windows without card access, each with the Bluetooth
+  module supply (PF15, BT_CTL) off or on.  Counters since the reset, u16, saturating.
+- Page Ld STATUS: 70 + 3c + l watched, 88 + 3c + l of them with a dip (category c 0..5, level l 0..2), 106 the last
+  stalled sector (level bits 1:0, category 4:2, dip 8, PVDO at its end 9, not watched 15, bit 14 set), 107 sectors not
+  watched (PVD just switched on, or VREFINT not ready after STOP).  HY_DIAG build: 182 .. 219.
+- No-card-access windows: started from the 10 ms step of the main loop; a window opens one tick after the last level
+  change (time for the PVD to settle at the new level), lasts 100 ticks, and is dropped uncounted by any card access
+  (sector, card start-up, card power-off), by the STOP preparation, or when PF15 changed during it.
+- STOP: the line-16 interrupt line is off and its pending bit clear before STOP (`brd/stop.s` `sd_pv_drop`), so that a
+  latched dip cannot end the STOP wait (it waits for EXTI_PR & EXTI_IMR).
+- Companion: the diagnosis report shows STATUS 70 .. 107 per category (F-1.42 and newer); iPhone and Android apps
+  show values 0 .. 25 and 56 only, as before.
+- Calibration, serial and options: not touched (RAM counters only, EEPROM not written).
+
+### 2.46 Card reads in ST's order (implemented, IMP-73, F-1.43; the bootloader B-1.18 unchanged)
+- Found (2026-12-14): the 128 GB card stalls on F-1.42 with no supply dip counted (3 downloads, 0 dips at 2.7 / 2.9 /
+  3.1 V while reading).  The block read is v2.05's copy of ST's SPL V3.5.0 SD_ReadBlock: the receiver is armed before
+  CMD17, but the SDIO interrupts, DMAEN and DMA2 channel 4 come only after CMD17's answer has been polled; hardware
+  flow control is off (CLKCR 0x0101), so a card that starts sending at once fills the 32-word FIFO with nothing
+  draining it.  ST's later driver (stm324xg_eval_sdio_sd.c V1.1.1, 2013) sets up the interrupts and the DMA before
+  CMD16; a community.st.com thread on the V3.5.0 examples reports transfers that stop with words left in the FIFO
+  when time passes between CMD17 and the DMA setup.
+- `sd/sdcard.s` `sd_read_block` (production build only): every static SDIO flag cleared (ICR 0x7FF) and words left in
+  the receive FIFO by an errored block dropped; interrupts, DMAEN and DMA2 channel 4 set up; CMD16; data path; CMD17.
+  The answers of CMD16 / CMD17 clear only the command flags (as CMD13, IMP-34).  An error answer switches the
+  interrupts, data path and DMA channel off again and `disk_read` fails the sector with reason 5 (STATUS 3 = 0x0501)
+  at once instead of waiting out the end polls (v2.05 recorded those as reason 3).
+- Bootloader: `.if SD_READ_ONLY` keeps v2.05's body byte for byte; its image keeps B-1.18's sha256.
+- Companion, iPhone and Android name reason 5.  Emulator `test_sd_read_stall.py` R8: at every CMD17 DMAEN, MASK
+  0x32A, DMA2 channel 4 enabled with CNDTR 128; a card with read latency 0 and the CPU held 1 ms at CMD17 reads clean
+  (F-1.42: FIFO overrun); a block with a CRC error, then a clean read of correct data.
+- Calibration, serial and options: not touched.
+
+### 2.47 What the card said while a read stalled (implemented, IMP-74, F-1.44; the bootloader B-1.18 unchanged)
+- Found (2026-12-14, F-1.43, 128 GB card): read stalls still happen, and all of them are ended and read again, but now
+  with the whole block in the meter (STA DBCKEND only, FIFOCNT 0, MASK 0) while the card answers CMD12 with state data.
+  The SD Physical Layer Simplified Specification 6.00 (4.3.3) says the card returns to the transfer state after a
+  CMD17 block.  The stall snapshot (2.44) kept only CMD12's answer; what the card answered to the CMD13 polls was lost:
+  `sd_get_state` keeps a card status only when it has no error bit, and most error bits clear when they are read.
+- `sd/diskio.s` (production build only): at every poll of a block whose answer is CMD13's (SDIO_RESPCMD 13) the card
+  status (SDIO_RESP1) is ORed into a word, the first one kept, the answers and the failed polls (sd_get_status 2)
+  counted; at a stall these and the sector go into the snapshot: STATUS 108 / 109 the OR, 110 / 111 the first status,
+  112 polls with an answer, 113 failed polls, 114 / 115 the sector (HY_DIAG build: 220 .. 227).  A CMD13 without an
+  answer leaves the previous answer in the registers; it counts again and adds nothing new to the OR.
+- Companion and emulator `btft.py`: each status with its state and the name of every set bit (PLS 6.00 Table 4-42).
+  Emulator: card fault `status_err` (the next CMD13 answers carry ERROR); `test_sd_read_stall.py` R2 checks the OR,
+  the first status, the counts and the sector against the stalled CMD17.
+- Bootloader: everything under `.if !SD_READ_ONLY`; its image keeps B-1.18's sha256.
+- Calibration, serial and options: not touched (the new variables are in `.bss_port`, zero at every reset).
+
+### 2.48 No status question while the card sends a block (implemented, IMP-75, F-1.45; the bootloader B-1.18 unchanged)
+- Found (2026-12-15, F-1.44, 128 GB card, sector 9304): at a read stall the meter had the whole block (data end and DMA
+  end seen, nothing left to move) while the card answered every one of 65535+ CMD13 polls with state data and no
+  error bit, then CMD12 in state data; the sector read again correctly.  The SD specification (PLS 6.00 4.3.3) has the
+  card return to the transfer state by itself after a CMD17 block.  The meter sent its first CMD13 right after CMD17's
+  answer, while the card was still sending; ST's drivers (stm32l152d_eval_sdio_sd.c V1.0.1, SD_WaitReadOperation)
+  wait for the end of the block first, and Linux does not ask the card's status after a read.
+- `sd/diskio.s` (production build only): `sd_read_wait` after CMD17's answer waits, sending nothing, until the SDIO
+  data end and the DMA end are both seen or an SDIO data error comes, for at most 250 ms (25 ticks of 10 ms; above
+  the 100 ms SDHC / SDXC read access limit of PLS 6.00 4.6.2.1) with a poll backstop; then the CMD13 polling, the end
+  wait and the stall handling (CMD12, the sector read again) run as before.  STATUS 116 counts the blocks whose end
+  did not come within the 250 ms (HY_DIAG build: 228): a card that sends nothing, or a lost data-end / DMA-end
+  interrupt (such a block then also goes through the end wait as before).  The polling start (sd_dg_t0) is taken
+  after the wait, so the ticks of a failure (diagnosis value 15) no longer include it.
+- Companion and emulator `btft.py`: STATUS 116 in the diagnosis text.  Emulator: card fault `read_hang` (the block sent
+  completely, the card stays in the data state), counter `cmd13_in_data` (CMD13 received in the data state);
+  `test_sd_read_stall.py`: R1 / R8 no CMD13 during a block, R2 / R3 STATUS 116 counts the blocks that never came, R9 a
+  hanging card ended by CMD12 with STATUS 116 unchanged.
+- Bootloader: everything under `.if !SD_READ_ONLY`; its image keeps B-1.18's sha256 (its own read path keeps v2.05's
+  order).
+- Calibration, serial and options: not touched (`sd_dg_rwait` is in `.bss_port`, zero at every reset).
+- Meter test (2026-12-15, F-1.45 / B-1.18, 128 GB card): 10 downloads of EEVBlog.bin, all 10 equal to the card's
+  file (731 - 746 s); STATUS 56 (read stalls) and STATUS 116 both 0 after each, STATUS 2 = 0.  Before: F-1.44 1 stall
+  in 6 downloads, F-1.43 4 stalls in 3.
 
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|

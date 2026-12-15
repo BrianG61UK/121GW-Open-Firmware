@@ -27,10 +27,13 @@
 @     type 0x02 DATA   seq = packet number from 0, payload = the next bytes of the file
 @     type 0x03 END    all bytes sent: flush, check, copy, check the copy
 @     type 0x04 ABORT  back to waiting
-@     type 0x05 STATUS payload index(1): a diagnosis value in the answer's "next" field (bft_diag_tab: index 0 .. 55; 40 .. 48
+@     type 0x05 STATUS payload index(1): a diagnosis value in the answer's "next" field (bft_diag_tab: index 0 .. 116; 40 .. 48
 @                      are the extended link diagnosis counters and the battery voltage, ble/xdiag.s, IMP-44; 49 .. 55
-@                      the clock measurement, sys/msical.s, IMP-46; 56 .. 120 only in the diagnostic build HY_DIAG,
-@                      hy/hydiag.s)
+@                      the clock measurement, sys/msical.s, IMP-46; 56 read stalls ended with CMD12 (D1, F-1.39); 57 .. 69
+@                      the registers of the last read stall (D3), 70 .. 107 supply dips (D5 / D5b), 108 .. 115 what the
+@                      CMD13 polling of the last stalled sector saw and the sector (D8, F-1.44), 116 blocks whose end
+@                      did not come within 250 ms (D8b, F-1.45); in the diagnostic build HY_DIAG 56 .. 167 are
+@                      hy/hydiag.s and the values from 56 on follow at 168 .. 228)
 @     types 0x10 .. 0x15 SD card requests (LIST, READ, CHUNK, DELETE, INFO, FORMAT; ble/bftsd.s, IMP-36, IMP-39) and
 @     0x16 / 0x17 settings (GET, PUT; ble/bftset.s, IMP-37), answered with the type 0x82 answer described in ble/bftsd.s
 @     type 0x19 LEAVE    leave the page Ld as a SETUP press does (next page Fr or CL, IMP-52), answered with status 0 first (IMP-47)
@@ -181,7 +184,16 @@ bft_reset_due:  .space 1                    @ 1: restart once the link has been 
 @ 45 key / set-clock frames rejected, 46 packets answered with status 1 (CRC wrong), 47 answers / echoes not queued for lack of
 @ room, 48 battery voltage (0.01 V, read at the moment of the request).  Clock measurement (IMP-46, sys/msical.s; written at
 @ power-on and at every STOP wake): 49 / 50 MSI Hz measured with the trim as found (low / high half), 51 / 52 MSI Hz in use,
-@ 53 MSITRIM | status << 8 (CK_ST_*, macros.inc), 54 measurements made, 55 USART2_BRR
+@ 53 MSITRIM | status << 8 (CK_ST_*, macros.inc), 54 measurements made, 55 USART2_BRR.  D1 (F-1.39): 56 disk_read
+@ stalls ended with CMD12 whose sector was read again (sd_dg_stop; values 7 .. 11 then hold the state of the last stall,
+@ unless a later end-wait or write timeout replaced them); in the HY_DIAG build it is the last entry (168), after the
+@ hydiag values, so their indexes stay as they were.  D3 (F-1.40): 57 .. 69 the registers of the last read stall
+@ (sd/diskio.s sd_dg_stall_regs, sd_read_abort), after 56 (HY_DIAG build: 169 .. 181).  D5 / D5b (F-1.42): 70 .. 107
+@ the supply dips during card reads, card writes and 1 s windows without card access, each with the Bluetooth module
+@ off / on (sd/diskio.s sd_pv_arm / sd_pv_disarm / sd_pv_idle; HY_DIAG build: 182 .. 219).  D8 (F-1.44): 108 .. 115
+@ the CMD13 polling of the last stalled sector and the sector (sd/diskio.s sd_dg_p_note, sd_dg_stall_regs; HY_DIAG
+@ build: 220 .. 227).  D8b (F-1.45): 116 read blocks whose end did not come within 250 ms of CMD17's answer
+@ (sd/diskio.s sd_read_wait, sd_dg_rwait; HY_DIAG build: 228).
 bft_diag_tab:   .word bft_fails, bft_diag, sd_dg_count, sd_dg_op, sd_dg_sta, sd_dg_terr, sd_dg_wait
                 .word sd_dg_flags, sd_dg_dmaisr, sd_dg_cndtr, sd_dg_dcount, sd_dg_stahi, sd_dg_recov
                 .word sd_dg_r1, sd_dg_r1 + 2, sd_dg_ticks, sd_dg_icount, sd_dg_ierr, sd_dg_scrs, sd_dg_scr0, sd_dg_scr1
@@ -215,6 +227,31 @@ bft_diag_tab:   .word bft_fails, bft_diag, sd_dg_count, sd_dg_op, sd_dg_sta, sd_
     .endr
                 .word hyd_q3_notmsi
 .endif
+                .word sd_dg_stop                @ 56 (168 in the HY_DIAG build): read stalls ended with CMD12 (D1)
+    @ D3 (F-1.40), the last read stall: 57 SDIO_POWER, 58 CLKCR, 59 DCTRL, 60 DLEN, 61 STA bits 15..0, 62 FIFOCNT,
+    @ 63 MASK, 64 DTIMER bits 31..16, 65 DMA2 channel 4 CCR (before the abort); 66 the CMD12 SD error code, 67 RESPCMD,
+    @ 68 / 69 RESP1 after CMD12 (HY_DIAG build: 169 .. 181)
+                .word sd_dg_s_power, sd_dg_s_clkcr, sd_dg_s_dctrl, sd_dg_s_dlen, sd_dg_s_stalo, sd_dg_s_fifocnt
+                .word sd_dg_s_mask, sd_dg_s_dtimhi, sd_dg_s_dmaccr, sd_dg_s_c12err, sd_dg_s_respcmd
+                .word sd_dg_s_r1lo, sd_dg_s_r1hi
+    @ D5 / D5b (F-1.42), supply dips since the reset, category c (0 card read Bluetooth off, 1 read on, 2 write off,
+    @ 3 write on, 4 no card access 1 s window off, 5 on), level l (PLS 2.7 / 2.9 / 3.1 V): 70 + 3c + l watched,
+    @ 88 + 3c + l of them with a dip; 106 the last stalled sector (level bits 1:0, category 4:2, dip 8, PVDO 9, not
+    @ watched 15, bit 14 set; 0 none), 107 sectors not watched (HY_DIAG build: 182 .. 219)
+    .irp k, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34
+                .word sd_pv_reads + \k
+    .endr
+    .irp k, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34
+                .word sd_pv_dips + \k
+    .endr
+                .word sd_pv_snap, sd_pv_nw
+    @ D8 (F-1.44), the last read stall: 108 / 109 OR of the CMD13 card statuses of its polling (low / high half),
+    @ 110 / 111 the first of them, 112 polls with a CMD13 answer in the registers, 113 polls whose CMD13 failed
+    @ (sd_get_status 2), 114 / 115 the sector (HY_DIAG build: 220 .. 227)
+                .word sd_dg_s_por, sd_dg_s_por + 2, sd_dg_s_pfirst, sd_dg_s_pfirst + 2, sd_dg_s_pans, sd_dg_s_pbad
+                .word sd_dg_s_sector, sd_dg_s_sector + 2
+    @ D8b (F-1.45): 116 read blocks whose end did not come within 250 ms (HY_DIAG build: 228)
+                .word sd_dg_rwait
 bft_diag_tab_end:
 bft_diag_wid:   .byte 2, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2
                 .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2
@@ -230,11 +267,18 @@ bft_diag_wid:   .byte 2, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
                 .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2   @ 137 .. 156
                 .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2                              @ 157 .. 167
 .endif
+                .byte 2                                     @ 56 (HY_DIAG: 168): sd_dg_stop (D1)
+                .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 @ 57 .. 69 (HY_DIAG: 169 .. 181): the read stall (D3)
+                .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2   @ 70 .. 87 (HY_DIAG: 182 .. 199): watched
+                .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2   @ 88 .. 105 (HY_DIAG: 200 .. 217): dips
+                .byte 2, 2                                  @ 106, 107 (HY_DIAG: 218, 219): stall, not watched (D5)
+                .byte 2, 2, 2, 2, 2, 2, 2, 2                @ 108 .. 115 (HY_DIAG: 220 .. 227): CMD13 polling, sector (D8)
+                .byte 2                                     @ 116 (HY_DIAG: 228): read blocks without an end in 250 ms (D8b)
 bft_diag_wid_end:
 .if HY_DIAG
-    .equ BFT_DIAG_N, 168
+    .equ BFT_DIAG_N, 229
 .else
-    .equ BFT_DIAG_N, 56
+    .equ BFT_DIAG_N, 117
 .endif
     .if (bft_diag_tab_end - bft_diag_tab) != 4 * BFT_DIAG_N
     .error "bft_diag_tab does not have BFT_DIAG_N entries"

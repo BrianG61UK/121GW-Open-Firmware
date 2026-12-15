@@ -198,6 +198,10 @@ Tip: with `L4-20` a sensor's output reads directly in percent of its range, for 
 - **If you paired it already:** remove it in the computer's Bluetooth settings (Windows: Settings > Bluetooth & devices,
   `121GW`, the three dots, Remove device), switch the meter's Bluetooth off and on (hold PEAK twice), start the Companion.
 - **One connection at a time:** close any other Bluetooth app for the meter before using the Companion.
+- **No walk to `Ld-bt` for the card** (firmware 1.3.3 or newer, Companion 1.3.11 or newer): the Companion shows the page
+  `Ld-bt` by itself for each card operation and the page shown before again afterwards; the meter settings are read and
+  changed on any screen. It cannot while logging, in the MEM view, in calibration mode or while a page is being edited,
+  and says which.
 - **After an update over Bluetooth** the meter switches Bluetooth on by itself, so the Companion reconnects and
   confirms the update (firmware 1.2.2 with bootloader 1.1.4 or newer; GitHub issue 23). With an older bootloader, and
   after the one update that installs bootloader 1.1.4, hold PEAK to switch Bluetooth on.

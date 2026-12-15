@@ -116,6 +116,9 @@ FUNC sys_main
     cbz r0, .Lmain_step5
     movs r0, #0
     strb r0, [r1]                           @ consume the flag (0x08024BA6)
+    .if !SD_READ_ONLY
+    bl sd_pv_idle                           @ D5b (F-1.42): supply watch while the card is not accessed (1 s windows)
+    .endif
     bl fn_08014948                          @ dial (0x08024BA8)
     bl fn_0801680C                          @ keys (0x08024BAC)
     bl sense_pe10_pe11                      @ jack sense (0x08024BB0)
