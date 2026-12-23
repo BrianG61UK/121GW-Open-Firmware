@@ -90,7 +90,7 @@ semantics, fix waits for owner approval; **by design** = documented, judged inte
 | OF-75 | Display | The DIODE 15 V range shows the bargraph label "5" (full bar 5 V) where full bar is 50 V: the label is taken from the range number, which the 15 V selection does not change | low | fixed |
 | OF-76 | Display | The VA modes (uVA, mVA, VA, AC and DC) never set the bargraph label: the "0" of 50 / 500 stays as the mode before left it (from DCuA "50", from DCmA "5") | low | fixed |
 | OF-77 | Keys | One key pressed in the 2 s after every start and every wake from auto power-off starts a service path: MODE shows CAL1 (then REL: calibration mode), SETUP the date-code editing, MEM the cal.bin menu, RANGE all segments; a MODE pressed by chance after a start shows CAL1 | low | fixed |
-| OF-79 | Logging | The read back of a log flush never reports a differing byte; a flush writes the earlier bytes of its first sector back from one unchecked read; the closing MIN / MAX rows are never read back; a failed read back loses the rows and takes back 60 row numbers and a block whatever was written; logging start keeps rows pending from the run before; the byte copy counter of the write routine is 8 bits | medium | fixed (V1i-1, emulator test passes); rollback case fixed for later attempts on the same file in the same power-on run (V1i-1e, emulator cases 9-13 pass); new file and closing give-up with the flag set repaired on the same card, else SdE09 (V1i-1f, emulator cases 10, 14-17 pass); power loss out of scope, the owner's decision |
+| OF-79 | Logging | The read back of a log flush never reports a differing byte; a flush writes the earlier bytes of its first sector back from one unchecked read; the closing MIN / MAX rows are never read back; a failed read back loses the rows and takes back 60 row numbers and a block whatever was written; logging start keeps rows pending from the run before; the byte copy counter of the write routine is 8 bits | medium | fixed |
 
 ## Details
 ### OF-74 — DIODE 15 V: the bargraph flashes full once per reading
@@ -209,6 +209,10 @@ with another (s, p) clears it and reads the card.  Emulator cases C10 (rewritten
 the C6 / C8 updates in `test_log_verify.py` pass 2026-12-18.  Out of scope, the owner's decision 2026-12-18: a power
 loss while the flag is set; bytes [s, s + p) of the old file can then stay as the card stored them.  In that case the attempt that
 rolled back returned 8 and set `log_flush_failed` (which has no reader, see 4).
+Status: fixed in both builds (F-1.50, v1.5.0): V1i-1 (emulator test passes); the rollback case for later attempts on
+the same file in the same power-on run (V1i-1e, emulator cases 9-13 pass); the new file and closing give-up with the
+flag set repaired on the same card, else SdE09 (V1i-1f, emulator cases 10, 14-17 pass); power loss out of scope, the
+owner's decision.
 
 
 ### OF-01 — stale index when a table search fails
