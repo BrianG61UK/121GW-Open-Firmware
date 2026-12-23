@@ -13,9 +13,11 @@ CASE  write     NEW over OLD: result 32, the flash equal to NEW, page 63 never t
       page0     power lost while page 0 is blank in the last step; the same
       refuse    page 63 of the file wrong, a locked page, no file: 29, 35, 31 and nothing erased; file equal: 34
       ours      BM-2z: the model holds NEW (our firmware, the mark at 0x1F020) from power-on: ble_module_ours 1; OLD
-                written over it: result 32 and ble_module_ours 0 (the gap until the next power-on probe)
+                written over it: result 32 and ble_module_ours 0 (BM-1e F1: read from the written module, which
+                holds no settings record and no mark)
       ours62    BM-2z, the page writer (bw_run, key 0xB4, 0:BLEW.BIN): NEW from power-on, ble_module_ours 1; NEW with
-                page 62 blank written: page 62 alone erased and written, result 1, ble_module_ours 0
+                page 62 blank written: page 62 alone erased and written, result 1, ble_module_ours 0 (BM-1e F1: read
+                from the written module: page 62 blank)
 The first WIRE commands of each run go over the simulated wires bit by bit; after them the
 routines brd_cc_cmd and brd_cc_burst hand each command to the model at once, with the time their own instruction counts
 give (119 cycles a byte, blewrite.s header).  test_flow.py covers the wire level over a whole read-out.

@@ -1159,6 +1159,38 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   [s, s + p) of the old file can stay as the card stored them; the proposed sidecar file is not made.  Nothing
   truncates the file: after a rollback or 20 failed closing tries its directory size can include unchecked bytes past
   the good data, which the next session writes over.  The attempt that rolled back returned 8.
+- First flush of a forced new file (V1i-1d, OF-80, F-1.51): v2.05 wrote the header line of the new file and returned
+  (files.s 0x0801D91A), and the rows taken from the ring for that flush were never written, up to 60 at every forced
+  new file.  The header is now followed in the same flush by the pending rows.  Emulator: `test_log_verify.py` C18
+  (a forced new file while the ring is full, the reading rising 10 mV a second so each row is told apart): the new file
+  holds the header and rows 61..120 with their own readings, nothing stays pending.
+
+### 2.52 The meter follows the speed of our BLE112 module firmware (BM-1e, F-1.51, build switch BLE_BAUD_PROBE = 1 only)
+- What changes for the user: on the old meter whose BLE112 module runs our module firmware and has the debug wires,
+  the companion apps can set the module's speed (19200 or 115200) and the meter follows it by itself; the apps can
+  also back up the module and install our module firmware or a backup through the meter.  The release build is
+  unchanged: every module at 19200, and key code 0xBD is ignored there (the removed-code list of `ble/commands.s`).
+- Which speed (`ble/blewrite.s` bb_ours_speed, bb_rec_good, bb_apply): after the six bytes of the probe read, the
+  meter reads page 62 of the module (0x1F000, 56 records of 36 bytes, our module firmware's `src/flash.c`) from slot
+  55 down to 0, skips a slot whose first byte is 0xFF and takes the first good record: byte 0 = 24, byte 1 = 1, the
+  mark 5A A5 C3 3C at 32..35, CRC-16 (0x1021, start 0xFFFF) of bytes 0..27 at 28..29 low byte first, power 0..15 or
+  0xFF, speed 0 or 1, name length 1..18: the same record the module itself loads (set_load takes the last good one).
+  Results (STATUS 126 low byte): 10 ours at 19200, 11 ours at 115200, 12 the mark at 0x1F020 with no good record
+  (ours, 19200, the module's own default); no mark: the original firmware, decided by page 63 as before.
+- When: at every power-on probe, after every module write (0xB4, 0xBC) by reading the module written, and at every
+  switch-on of Bluetooth while the module is ours, off and the clock is MSI (`ble/blewrite.s` bb_switch_on, called by
+  `ble/commands.s` fn_0800C51A).  `ble_module_ours` is set or cleared only by a successful read.
+- Speed change by the apps: they write the module's settings characteristic, end the link without the byte 0xFD so
+  the meter's link watch (`ble/heartbeat.s`) switches the module off after 15 s and on after 5 s more; at that
+  switch-on the meter reads the new speed.
+- Key code 0xBD (F4 42 44 42 44): answered FB 01 FA (`ble/commands.s` ble_follow_frame), not handed to the key
+  routine; the apps send it only to F-1.51 and newer.
+- STATUS 120: low byte the result of the last read-out, high byte `bd_runs`, the count of read-outs (0xB3) and
+  whole-image writes (0xBC) started, so the apps can tell a step the meter ran from one it never got.
+- RAM: `bb_rec` 36 bytes in `.bss_port.blewrite` (BLE_BAUD_PROBE = 1 only); calibration, serial and options stay in
+  the v2.05 RAM below 0x200080FC; no EEPROM access.
+- Emulator: `test_module_settings.py` S1..S12 (the records of each case, the switch-on, 0xBD in both builds, the run
+  counter), `test_ble_ours.py` O1 / O3 updated (a good 115200 record; the mark alone).
 
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|

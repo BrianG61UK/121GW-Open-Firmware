@@ -333,7 +333,7 @@ def run_tests(image):
     n5 = len(e.ble_rx)
     u.rx_feed(C.key_frame(0xB3))
     e.advance(3.0)
-    T.check('F5: result 5 (no answer)', ram16(e, image, 'bd_result') == 5, '%d' % ram16(e, image, 'bd_result'))
+    T.check('F5: result 5 (no answer)', (ram16(e, image, 'bd_result') & 0xFF) == 5, '%d' % (ram16(e, image, 'bd_result') & 0xFF))
     echo = bytes(e.ble_rx[n5:]).find(C.key_frame(0xB3))
     T.check('F5: echo sent, link up again with frames after it', echo >= 0
             and len(C.frames_with_times(e, n5 + echo + len(C.key_frame(0xB3)))) >= 1)
@@ -350,10 +350,10 @@ def run_tests(image):
     u.rx_feed(C.key_frame(0xB3))
     for _ in range(120):
         e.advance(1.0)
-        if ram16(e, image, 'bd_result') != 5 or len(cc.cmds) > 100000:
-            if ram16(e, image, 'bd_result') == 1:
+        if (ram16(e, image, 'bd_result') & 0xFF) != 5 or len(cc.cmds) > 100000:
+            if (ram16(e, image, 'bd_result') & 0xFF) == 1:
                 break
-    r = ram16(e, image, 'bd_result')
+    r = (ram16(e, image, 'bd_result') & 0xFF)
     T.check('F6: result 1', r == 1, 'result %d, %d commands, chip id 0x%04X, info 0x%02X'
             % (r, len(cc.cmds), ram16(e, image, 'bd_chipid'), ram16(e, image, 'bd_info')))
     T.check('F6: GET_CHIP_ID first, then only 0x34 / 0x55 / 0x57', cc.cmds[:1] == [0x68]
@@ -373,13 +373,13 @@ def run_tests(image):
     cc.locked, cc.cmds = True, []
     u.rx_feed(C.key_frame(0xB3))
     e.advance(3.0)
-    T.check('F7: result 3, commands 0x68, 0x34 only', ram16(e, image, 'bd_result') == 3 and cc.cmds == [0x68, 0x34],
-            '%d %r' % (ram16(e, image, 'bd_result'), cc.cmds))
+    T.check('F7: result 3, commands 0x68, 0x34 only', (ram16(e, image, 'bd_result') & 0xFF) == 3 and cc.cmds == [0x68, 0x34],
+            '%d %r' % ((ram16(e, image, 'bd_result') & 0xFF), cc.cmds))
     cc.locked, cc.chipid, cc.cmds, cc.bad = False, 0x41, [], []
     u.rx_feed(C.key_frame(0xB3))
     e.advance(3.0)
-    T.check('F8: result 2, command 0x68 only', ram16(e, image, 'bd_result') == 2 and cc.cmds == [0x68],
-            '%d %r' % (ram16(e, image, 'bd_result'), cc.cmds))
+    T.check('F8: result 2, command 0x68 only', (ram16(e, image, 'bd_result') & 0xFF) == 2 and cc.cmds == [0x68],
+            '%d %r' % ((ram16(e, image, 'bd_result') & 0xFF), cc.cmds))
 
     print('F11 32 KB chip')
     flash32 = bytes((k * 11 + 5) & 0xFF for k in range(32768))
@@ -387,14 +387,14 @@ def run_tests(image):
     u.rx_feed(C.key_frame(0xB3))
     for _ in range(60):
         e.advance(1.0)
-        if ram16(e, image, 'bd_result') == 1:
+        if (ram16(e, image, 'bd_result') & 0xFF) == 1:
             break
     e.advance(2.0)
     st = F.card_state(card)
     got = next((v for p, v in st.items() if p.upper().endswith('BLE112.BIN')), None)
     T.check('F11: result 1, file equal to the 32 KB flash (bank 0 from the common area)',
-            ram16(e, image, 'bd_result') == 1 and got == flash32 and not cc.bad,
-            'result %d, file %s, faults %r' % (ram16(e, image, 'bd_result'), None if got is None else len(got), cc.bad[:3]))
+            (ram16(e, image, 'bd_result') & 0xFF) == 1 and got == flash32 and not cc.bad,
+            'result %d, file %s, faults %r' % ((ram16(e, image, 'bd_result') & 0xFF), None if got is None else len(got), cc.bad[:3]))
 
     def clear_result():
         """bd_result 0 before a key: the wait below then sees this run's result, not the last run's."""
@@ -406,11 +406,11 @@ def run_tests(image):
         u.rx_feed(C.key_frame(key))
         for _ in range(60):
             e.advance(1.0)
-            if ram16(e, image, 'bd_result') != 0:
+            if (ram16(e, image, 'bd_result') & 0xFF) != 0:
                 break
         e.advance(2.0)
         got = next((v for p, v in F.card_state(card).items() if p.upper().endswith('BLE112.BIN')), None)
-        r = ram16(e, image, 'bd_result')
+        r = (ram16(e, image, 'bd_result') & 0xFF)
         T.check('%s: key 0x%02X result 1, map %d, file equal, no model fault, DD driven by both at most 16 cycles'
                 % (name, key, m), r == 1 and ram16(e, image, 'bd_map') == m and got == cc.flash and not cc.bad
                 and cc.overlap <= 16, 'result %d map %d file %s faults %r overlap %d trace %r'
@@ -427,12 +427,12 @@ def run_tests(image):
     u.rx_feed(C.key_frame(0xB3))
     for _ in range(10):
         e.advance(1.0)
-        if ram16(e, image, 'bd_result') != 0:
+        if (ram16(e, image, 'bd_result') & 0xFF) != 0:
             break
     e.advance(1.0)
     T.check('F12: key 0xB3 (map 0) result 5, no command reached the model, map 0',
-            ram16(e, image, 'bd_result') == 5 and cc.cmds == [] and ram16(e, image, 'bd_map') == 0,
-            'result %d cmds %r map %d' % (ram16(e, image, 'bd_result'), cc.cmds[:3], ram16(e, image, 'bd_map')))
+            (ram16(e, image, 'bd_result') & 0xFF) == 5 and cc.cmds == [] and ram16(e, image, 'bd_map') == 0,
+            'result %d cmds %r map %d' % ((ram16(e, image, 'bd_result') & 0xFF), cc.cmds[:3], ram16(e, image, 'bd_map')))
     readout('F12', 0xB7, 1)
 
     print('F13 module wired as map 3 (RESET PF12, DC PA0, DD PE14) after runs with PE14 as RESET (open drain)')

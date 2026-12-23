@@ -7,10 +7,11 @@ design.md "BM-2z revised" and its critique).
 The module is the CC2540 debug-interface model of test_module_write.py (OSCILLATOR_STABLE set), wired at power-on, with a flash made here: every byte
 0xFF, the two UART set-up records at 0x1FF07 and 0x1FF31 as BAUD_E 11 / BAUD_M 216 (115200), and page 62 with the
 settings record of our firmware (mark 5A A5 C3 3C at 0x1F020) or without it.
-  O1 the mark: ble_module_ours 1, ble_baud_fast 1, bb_result 1; status frames with their bytes back to back
+  O1 a good settings record at 115200 (BM-1e): ble_module_ours 1, ble_baud_fast 1, bb_result 11; status frames with their bytes back to back
      (consecutive frame ends one 11-bit character apart at 115200, 95.5 us, less than 150 us)
   O2 no mark (FF): ble_module_ours 0, ble_baud_fast 1, bb_result 1; the E1g gap (frame ends at least 190 us apart)
-  O3 the mark read gets no answer (the model keeps DD high after MOV DPTR,#0xF020): ble_module_ours 0, and the baud,
+  O3 the mark alone (no good record) and its read gets no answer (the model keeps DD high after MOV DPTR,#0xF020):
+     ble_module_ours 0 (not known as ours at the reset), and the baud,
      result and records as the six bytes gave them (115200, 1)
   O4 page Ld with ble_module_ours 1 (set here): READ stages a file part, CHUNK 0 brings its 243-byte answer back to
      back; a second READ fed while that answer is sent makes the meter switch SYSCLK for the card (bft_card_begin): the
@@ -33,6 +34,7 @@ import test_bt_upload as U  # noqa: E402
 import btft  # noqa: E402
 from test_flow import ram16  # noqa: E402
 from test_module_write import Module  # noqa: E402
+from test_module_settings import record  # noqa: E402
 
 MARK = bytes([0x5A, 0xA5, 0xC3, 0x3C])
 SETUP = bytes([0x42, 0x0B, 0xD8])                    # U1UCR, BAUD_E 11, BAUD_M 216: 115200 (SWRU191F Table 17-1)
@@ -41,10 +43,14 @@ CHAR_SLOW = 11 / 19200.0
 
 
 def flash(mark):
+    """mark True: a good settings record of our firmware at 115200 in slot 0 (BM-1e: the speed comes from it);
+    'only': the mark at 0x1F020 with no good record; False: FF (another firmware)."""
     f = bytearray(b'\xFF' * 0x20000)
     f[0x1FF07:0x1FF0A] = SETUP
     f[0x1FF31:0x1FF34] = SETUP
-    if mark:
+    if mark is True:
+        f[0x1F000:0x1F024] = record(1, 1)
+    elif mark == 'only':
         f[0x1F000:0x1F004] = bytes([0x18, 0x01, 0x00, 0x00])
         f[0x1F020:0x1F024] = MARK
     return bytes(f)
@@ -94,8 +100,8 @@ def run_tests(image):
     print('O1 our firmware (mark at 0x1F020)')
     powered.mark = True
     e, cc, times = powered(image, Module)
-    T.check('O1: ble_module_ours 1, ble_baud_fast 1, bb_result 1',
-            (byte(e, image, 'ble_module_ours'), byte(e, image, 'ble_baud_fast'), byte(e, image, 'bb_result')) == (1, 1, 1),
+    T.check('O1: ble_module_ours 1, ble_baud_fast 1, bb_result 11 (BM-1e: the 115200 of its settings record)',
+            (byte(e, image, 'ble_module_ours'), byte(e, image, 'ble_baud_fast'), byte(e, image, 'bb_result')) == (1, 1, 11),
             '%d %d %d' % (byte(e, image, 'ble_module_ours'), byte(e, image, 'ble_baud_fast'), byte(e, image, 'bb_result')))
     least, most = spacing(times[-200:])
     T.check('O1: bytes back to back (frame ends one character apart)', least is not None and most < 150e-6
@@ -113,7 +119,7 @@ def run_tests(image):
     model_ok('O2', e, cc)
 
     print('O3 the mark read gets no answer')
-    powered.mark = True
+    powered.mark = 'only'
     e, cc, times = powered(image, NoMark)
     T.check('O3: ble_module_ours 0, ble_baud_fast 1, bb_result 1',
             (byte(e, image, 'ble_module_ours'), byte(e, image, 'ble_baud_fast'), byte(e, image, 'bb_result')) == (0, 1, 1),

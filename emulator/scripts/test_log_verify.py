@@ -25,7 +25,7 @@ Cases (each boots its own emulator; cases 5 and 6 one more for the clean run):
   4 write fault on every write of n: 2 rounds fail, rollback, result 8; at the next session (fault removed) log_pending,
     log_row_no, log_blocks and log_file_size are those before the write; it writes the same rows 1..60, log_blocks + 1
   5 new file, n from a clean run: write fault on a header byte: round 1 repairs, result 0, header no longer due
-  6 header-only flush of a forced new file (20 failed sessions with 'write_crc', log_force_new_file) failing every
+  6 first flush of a forced new file (20 failed sessions with 'write_crc', log_force_new_file) failing every
     round (write fault on every write of the new file's first sector): result 8, log_row_no and log_blocks unchanged,
     log_file_size 0; the next session (fault removed) writes the header at offset 0
   7 closing session with a write fault in the MIN / MAX rows (armed at log_write_minmax_rows): one rewrite round, the
@@ -74,6 +74,10 @@ a failure shows SdE09 = log_error_code 9):
     unchanged
   17 as 14, and at log_force_new_file the boot sector's volume serial of the image is changed: result 9, SdE09, no open
     and no write of n by the repair, the old file still holds the faulty byte, a new file with the header
+V1i-1d (design.md "V1i-1d design": the first flush of a forced new file writes the header and the pending rows):
+  18 forced_run with the input rising 10 mV a second while the ring phase 1 cannot write fills: right after session
+    f + 1 (no later session), result 0, log_pending 0, log_row_no + 60, the new file holds START, the header and rows
+    R0 + 1 .. R0 + 60 in order whose first reading never falls and takes at least 30 values; largest log_buf_len <= 10000
 The helpers are those of test_backlight_timer.py.
 """
 import os
@@ -575,9 +579,10 @@ def case5(image):
     drop_card(card)
 
 
-def forced_run(image, card, n_new):
+def forced_run(image, card, n_new, ramp=False):
     """Rows 1..60 written, then 'write_crc' on every block until log_force_new_file; with n_new the new file's first
-    sector then gets a write fault on every write until the session after the next.  Returns (e, rec, info)."""
+    sector then gets a write fault on every write until the session after the next; with ramp the input steps up by
+    10 mV every second while the ring that phase 1 cannot write fills, so its 60 records differ.  Returns (e, rec, info)."""
     e, rec = setup(image, card)
     T.check('rows flush done', wait_rows(e, 60))
     info = {}
@@ -597,6 +602,13 @@ def forced_run(image, card, n_new):
     rec.on['log_session_once'].append(at_session)
     info['before'] = Rec.state(e.m.uc)
     e.sdcard.faults['write_crc'] = 10 ** 9
+    if ramp:
+        t, v = 0.0, 1.0
+        while 'forced' not in info and t < 150.0:
+            v = round(v + 0.01, 3)
+            e.command({'input': {'kind': 'V', 'value': v, 'ac': False}})
+            e.advance(1.0)
+            t += 1.0
     T.check('new file forced after 20 failed sessions', wait(e, lambda: 'forced' in info, 150.0))
     e.sdcard.faults['write_crc'] = 0
     T.check('phase 2 done', wait(e, lambda: idle(e), 30.0))
@@ -604,7 +616,7 @@ def forced_run(image, card, n_new):
 
 
 def case6(image):
-    print('C6 header-only flush of a forced new file failing every round: rollback to size 0, counters unchanged')
+    print('C6 first flush of a forced new file failing every round: rollback to size 0, counters unchanged')
     card = new_card()
     ref = copy_card(card, 'ref')
     e, rec, info = forced_run(image, ref, None)
@@ -650,6 +662,50 @@ def case6(image):
         T.check('the header written at offset 0', vs[0]['flush_start'] == 0)
         data = check_file(e, card, file_name(e), vs[0], 'C6')
         T.check('C6: the new file starts with START', data is not None and data.startswith(b'START,'))
+    finish(e)
+    del e
+    drop_card(card)
+
+
+def case18(image):
+    print('C18 forced new file: its first flush holds the header and the 60 rows phase 1 could not write (V1i-1d)')
+    card = new_card()
+    e, rec, info = forced_run(image, card, None, ramp=True)
+    if 'forced' not in info:
+        del e
+        drop_card(card)
+        return
+    f = info['forced']
+    r0 = info['before']['row_no']
+    # read at the end of session f + 1: no later session has run, so rows in the file come from that session
+    T.check('only session f + 1 ran after the force (session %d, f %d)' % (rec.session, f), rec.session == f + 1)
+    T.check('session f + 1: result 0', rec.result('log_session_once', f + 1) == [0], repr(rec.sessions_after(f)))
+    T.check('log_pending 0 after it (%d)' % T.rd(e, A_PENDING, 4), T.rd(e, A_PENDING, 4) == 0)
+    T.check('log_row_no %d = %d + 60' % (T.rd(e, A_ROW_NO, 4), r0), T.rd(e, A_ROW_NO, 4) == r0 + 60)
+    T.check('largest log_buf_len %d <= 10000' % rec.buf_max_write, rec.buf_max_write <= 10000)
+    names = csv_names(card)
+    name_new = file_name(e)
+    T.check('two files, the new one %s' % name_new, len(names) == 2 and name_new in names, repr(names))
+    _, data = read_file(card, name_new)
+    text = data.decode('latin1') if data is not None else ''
+    lines = text.split('\r\n')
+    rows = [ln for ln in lines if ln[:1].isdigit()]
+    nums = [int(ln.split(',')[0]) for ln in rows]
+    print('  C18: %d rows, first %r, last %r' % (len(rows), rows[:1], rows[-1:]))
+    T.check('C18: the new file starts with START', text.startswith('START,'))
+    T.check('C18: rows %d .. %d in order, no gap, no repeat' % (r0 + 1, r0 + 60), nums == list(range(r0 + 1, r0 + 61)),
+            'first %r last %r count %d' % (nums[:3], nums[-3:], len(nums)))
+    # the ring's records were taken while the input rose 10 mV a second: the reading of each row rises (row layout
+    # 'number,date,time,mode,reading,unit,...': field 4, as the rows of this case print it)
+    vals = []
+    for ln in rows:
+        try:
+            vals.append(float(ln.split(',')[4]))
+        except (IndexError, ValueError):
+            vals.append(None)
+    ok = None not in vals and vals == sorted(vals) and len(set(vals)) >= 30
+    T.check('C18: the rows are the ring of the ramp (first reading never falls, at least 30 values)', ok,
+            'values %r .. %r, distinct %d' % (vals[:3], vals[-3:], len(set(v for v in vals if v is not None))))
     finish(e)
     del e
     drop_card(card)
@@ -1318,7 +1374,7 @@ def case13(image):
 
 CASES = {'1': case1, '2': case2, '3': case3, '4': case4, '5': case5, '6': case6, '7': case7, '8': case8, '9': case9,
          '9b': case9b, '9c': case9c, '10': case10, '11': case11, '12': case12, '13': case13, '14': case14,
-         '14b': case14b, '15': case15, '15b': case15b, '16': case16, '17': case17}
+         '14b': case14b, '15': case15, '15b': case15b, '16': case16, '17': case17, '18': case18}
 
 
 def main(argv):

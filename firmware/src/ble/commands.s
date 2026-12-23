@@ -54,6 +54,8 @@
                                              @ over PE14 / PF12 / PA0; ble/bledump.s bd_maps)
     .equ BLE_FECON_CODE,    0x9D             @ IMP-60 (removed by IMP-62): accepted, does nothing
     .equ BLE_FECOFF_CODE,   0x9E             @ IMP-60 (removed by IMP-62): accepted, does nothing
+    .equ BLE_FOLLOW_CODE,   0xBD             @ BM-1e R4 (F4 42 44 42 44): build switch BLE_BAUD_PROBE = 1 answers FB 01 x
+                                             @ (ble_follow_frame); without the switch accepted, nothing done
     .equ BLE_RATE4_CODE,    0xA1             @ IMP-61 (removed by IMP-62): 0xA1..0xA4 accepted, do nothing
     .equ BLE_RATE0_CODE,    0x99             @ IMP-55: 0x99..0x9C set the frame rate code 0..3 (2, 4, 10, 20 per second)
                                              @ for this link: ble_rate_link, not ble_rate or EEPROM 0x015 (the companion's
@@ -65,6 +67,13 @@
 ble_version_frame:
     .byte 0xF6, FW_VER_C0, FW_VER_C1, FW_VER_C2, FW_VER_C3, FW_VER_C4
     .byte 0xF6 ^ FW_VER_C0 ^ FW_VER_C1 ^ FW_VER_C2 ^ FW_VER_C3 ^ FW_VER_C4
+.if BLE_BAUD_PROBE
+@ ble_follow_frame - BM-1e R4, answer to key code 0xBD: FB, 01 (follows the module's settings speed at every switch-on
+@ of Bluetooth and writes module firmware: 0xB3 / 0xBC), XOR of the two bytes before it
+ble_follow_frame:
+    .byte 0xFB, 0x01, 0xFB ^ 0x01
+    .equ BLE_FOLLOW_LEN, 3
+.endif
 
     .section .text.ble, "ax", %progbits
 
@@ -289,7 +298,13 @@ FUNC fn_0800C332
     bne 17f
     bl bwf_run                              @ 0xBC: BM-2w, pages 0..62 from 0:BLEF.BIN (ble/blewrite.s)
     b .L0800C46C
-17:
+17: cmp r0, #BLE_FOLLOW_CODE
+    bne 18f
+    ldr r0, =ble_follow_frame               @ 0xBD: BM-1e R4, "this meter follows the module's settings and writes
+    movs r1, #BLE_FOLLOW_LEN                @ module firmware"; a full queue refuses it, the app asks again
+    bl ble_tx_queue_put
+    b .L0800C46C
+18:
 .endif
     subs r1, r0, #BLE_BDMAP0_CODE
     cmp r1, #5
@@ -305,6 +320,8 @@ FUNC fn_0800C332
     beq .L0800C46C
     cmp r0, #BLE_FECOFF_CODE
     beq .L0800C46C
+    cmp r0, #BLE_FOLLOW_CODE                @ BM-1e R4: 0xBD in a build without BLE_BAUD_PROBE: no answer, and it
+    beq .L0800C46C                          @ does not reach the key routine
     subs r1, r0, #BLE_RATE4_CODE
     cmp r1, #3
     bls .L0800C46C
@@ -468,6 +485,9 @@ FUNC fn_0800C51A
     ldrb r0, [r0, #0x0]                     @ 0800C522  r0 = ble_enable
     cmp r0, #0x0                            @ 0800C524  compare ble_enable with 0
     beq .L0800C52E                          @ 0800C526  if ble_enable == 0
+.if BLE_BAUD_PROBE
+    bl bb_switch_on                         @ BM-1e R2: a module known as ours: its settings' speed read again first
+.endif
     bl usart2_init_pf15_high                @ 0800C528  power the BLE module and start USART2 at 19200 baud (BM-1t build:
                                             @ 115200 when ble_baud_fast is set) [r0=ble_enable]
     bl fn_0800C5D2                       @ OF-11: build a frame now (v2.05 builds only at TIM2 count 40)

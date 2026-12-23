@@ -36,7 +36,7 @@
 @ When the chip does not answer, DC gives 8 + 64 x 8 clocks and DD is driven for the 8 bits of GET_CHIP_ID only.
 @ An unmodified meter: the DD pin open with its pull-up reads DD high = never ready: GET_CHIP_ID times out (result
 @ 5), nothing else is sent.  PE14 / PF12 / PA0 are open pins there.
-@ Result (bd_result, page Ld STATUS 120): 0 never run, 1 file written, 2 the chip ID is not a CC2540, 3 debug locked,
+@ Result (bd_result low byte, page Ld STATUS 120 low byte; the high byte counts the runs, BM-1e C5'): 0 never run, 1 file written, 2 the chip ID is not a CC2540, 3 debug locked,
 @ 4 card error, 5 no answer (DD never ready), 6 refused (link off or page Ld shown), 7 unknown flash size, 8 refused
 @ in the build with BLE_BAUD_PROBE = 1: a write marker (0:BLEF.RUN or 0:BLEW.RUN, ble/blewrite.s bw_marker_any) is on
 @ the card, or the card could not be read to show none is, so 0:BLE112.BIN (the reference of an unfinished write) is
@@ -83,7 +83,9 @@ bd_buf:         .space BD_CHUNK             @ bytes read, written to the card pe
 bd_bw:          .space 4                    @ f_write: bytes written
 bd_c_fmap:      .space 8                    @ the FMAP command, built per bank: 4, 0x57, 0x75, 0x9F, bank
     .global bd_result, bd_chipid, bd_info, bd_lv, bd_map
-bd_result:      .space 2                    @ last result (BD_R_*), page Ld STATUS 120
+bd_result:      .space 2                    @ page Ld STATUS 120: low byte the last result (BD_R_*), high byte bd_runs,
+                                            @ the count of read-outs (0xB3, 0xB6..0xBB) and whole-image writes (0xBC,
+                                            @ bw_boot) started, wrapping at 256 (BM-1e C5': an app sees that its step ran)
 bd_chipid:      .space 2                    @ GET_CHIP_ID answer, STATUS 121
 bd_info:        .space 2                    @ CHIPINFO0, STATUS 122
 bd_lv:          .space 2                    @ pin levels, four nibbles (BW-9), STATUS 123
@@ -365,6 +367,10 @@ ENDFUNC bd_read_flash
 @ -----------------------------------------------------------------------------
 FUNC bd_run
     push {r4, r5, r6, r7, r8, lr}
+    ldr r1, =bd_result
+    ldrb r2, [r1, #1]
+    adds r2, r2, #1
+    strb r2, [r1, #1]                       @ BM-1e C5': bd_runs (STATUS 120 high byte) + 1 at every run, wrapping
     movs r4, #BD_R_REFUSED
     ldr r1, =bd_map
     strh r0, [r1]
@@ -512,7 +518,7 @@ FUNC bd_run
     bl usart2_init_pf15_high                @ module on from a power-on reset, link up again
 .Lbd_store:
     ldr r0, =bd_result
-    strh r4, [r0]
+    strb r4, [r0]                           @ the result in the low byte; the high byte is bd_runs (BM-1e C5')
     pop {r4, r5, r6, r7, r8, pc}
 ENDFUNC bd_run
     .ltorg

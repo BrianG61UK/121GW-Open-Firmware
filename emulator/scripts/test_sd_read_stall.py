@@ -100,6 +100,17 @@ def pv_cat(v, c):
     return v[3 * c:3 * c + 3], v[18 + 3 * c:21 + 3 * c]
 
 
+def pv_ram(e, mp):
+    """STATUS 70 .. 105 straight from RAM (sd_pv_reads, sd_pv_dips: u16 each, the layout of STATUS 70..105): no link
+    request between the read and the next step, so no 1 s window can close in between (a read over the link takes
+    36 requests of at least 0.02 s each)."""
+    out = []
+    for name in ('sd_pv_reads', 'sd_pv_dips'):
+        a = T.symbol(mp, name)
+        out += [T.rd(e, a + 2 * k, 2) for k in range(18)]
+    return out
+
+
 def pv_diff(a, b):
     return [b[i] - a[i] for i in range(36)]
 
@@ -296,13 +307,15 @@ def run_tests(image):
                 % (4 + bt, w, dd), sum(w) >= 2 and sum(dd) == 0)
         T.check('nothing counted in reads, writes or the other idle category', sum(d[0:12]) == 0 and sum(d[18:30]) == 0
                 and pv_cat(d, 5 - bt) == ([0] * 3, [0] * 3), repr(d))
-    j0 = pv(link)
+    mp = os.path.join(os.path.dirname(os.path.abspath(image)), '121gw.map')
+    j0 = pv_ram(e, mp)                           # from RAM, the voltage set at once after it (race of run 51412474446)
     e.pwr.set_vdd(2.8)
     e.advance(4.5)
-    j1 = pv(link)
+    j1r = pv_ram(e, mp)
     e.pwr.set_vdd(3.3)
-    if None not in j0 and None not in j1:
-        d = pv_diff(j0, j1)
+    j1 = pv(link)
+    if None not in j1:
+        d = pv_diff(j0, j1r)
         w, dd = pv_cat(d, 4 + bt)
         print('    ' + btft.explain_dips(j1))
         T.check('4.5 s at 2.8 V without card access: windows at 2.9 / 3.1 V all with a dip, none at 2.7 V (%r, %r)'

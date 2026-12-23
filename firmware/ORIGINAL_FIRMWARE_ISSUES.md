@@ -91,6 +91,7 @@ semantics, fix waits for owner approval; **by design** = documented, judged inte
 | OF-76 | Display | The VA modes (uVA, mVA, VA, AC and DC) never set the bargraph label: the "0" of 50 / 500 stays as the mode before left it (from DCuA "50", from DCmA "5") | low | fixed |
 | OF-77 | Keys | One key pressed in the 2 s after every start and every wake from auto power-off starts a service path: MODE shows CAL1 (then REL: calibration mode), SETUP the date-code editing, MEM the cal.bin menu, RANGE all segments; a MODE pressed by chance after a start shows CAL1 | low | fixed |
 | OF-79 | Logging | The read back of a log flush never reports a differing byte; a flush writes the earlier bytes of its first sector back from one unchecked read; the closing MIN / MAX rows are never read back; a failed read back loses the rows and takes back 60 row numbers and a block whatever was written; logging start keeps rows pending from the run before; the byte copy counter of the write routine is 8 bits | medium | fixed |
+| OF-80 | Logging | The first flush of a forced new log file writes the header alone: the rows waiting in the ring are taken but never written, so up to 60 rows are lost at every forced new file | medium | fixed |
 
 ## Details
 ### OF-74 — DIODE 15 V: the bargraph flashes full once per reading
@@ -213,6 +214,17 @@ Status: fixed in both builds (F-1.50, v1.5.0): V1i-1 (emulator test passes); the
 the same file in the same power-on run (V1i-1e, emulator cases 9-13 pass); the new file and closing give-up with the
 flag set repaired on the same card, else SdE09 (V1i-1f, emulator cases 10, 14-17 pass); power loss out of scope, the
 owner's decision.
+
+### OF-80 — the first flush of a forced new log file writes the header alone and the pending rows are lost
+When 20 card sessions in a row fail, `FUN_0801D126` calls `FUN_0801D51A` (0x0801D160), which asks for a new file
+(log_new_file = 1, log_file_seq + 1) and keeps the 60 rows of the ring that could not be written pending
+(`log_pending` 0x20007D44 = 60).  The next session creates the file and sets the header due; `FUN_0801D8FC` writes the
+header and, on success, branches past its row loop (0x0801D91A -> 0x0801D9A0), so it returns 0 with the rows still
+pending.  The session ends with 0, the write request is cleared, and the next record (`FUN_08010B64`) finds the ring
+index at 60, restarts it at slot 0 and overwrites the pending rows; at the 60th new record `log_pending` is set to 60
+again.  The 60 rows are in neither file.  Only a logging stop before the next record writes them (its closing session).
+Port: after the header the flush goes on with the pending rows in the same flush (`log/files.s` log_flush_records); at
+a plain logging start nothing is pending and the flush is the header alone, as before.
 
 
 ### OF-01 — stale index when a table search fails

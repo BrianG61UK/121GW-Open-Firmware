@@ -86,9 +86,11 @@ jobs:
     needs: plan
     if: github.ref_type != 'tag' && needs.plan.outputs.scripts != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # run 51412474446 (F-1.50): test_sd_read_stall.py and test_flow.py passed 2280 s (sd_read_stall: 1382 s in run
+    # 49667252540, every section about 1.7 times slower in the new run)
+    timeout-minutes: 60
     env:
-      EMU_TEST_WALL_S: '2280'                # the tests' own wall-clock guard (default 1800 s), below the job timeout
+      EMU_TEST_WALL_S: '3480'                # the tests' own wall-clock guard (default 1800 s), below the job timeout
     strategy:
       fail-fast: false
       matrix:

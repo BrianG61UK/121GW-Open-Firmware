@@ -259,7 +259,8 @@ bft_diag_tab:   .word bft_fails, bft_diag, sd_dg_count, sd_dg_op, sd_dg_sta, sd_
     @ were sent with CTSE off before a clock switch, 119 links on which the stall guard switched CTS flow control off
     @ (ble/usart.s; HY_DIAG build: 229 .. 231)
                 .word ble_cts_seen, ble_cts_forced, ble_cts_off
-    @ BW-3: 120 the result of the last BLE112 read-out, 121 its GET_CHIP_ID answer, 122 CHIPINFO0; BW-9: 123 the pin
+    @ BW-3: 120 the result of the last BLE112 read-out (low byte; high byte bd_runs, the count of read-outs and
+    @ whole-image writes started, BM-1e C5'), 121 its GET_CHIP_ID answer, 122 CHIPINFO0; BW-9: 123 the pin
     @ levels of that run, 124 its role map (ble/bledump.s; HY_DIAG build: 232 .. 236)
                 .word bd_result, bd_chipid, bd_info, bd_lv, bd_map
 .if BLE_BAUD_PROBE

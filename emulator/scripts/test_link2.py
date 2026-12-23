@@ -311,7 +311,8 @@ def run_tests(image):
 
     print('L5 pace')
     el.usart2.rx_feed(C.key_frame(0x9C))
-    el.usart2.rx_feed(C.key_frame(0xAE))
+    el.advance(0.5)                     # the meter holds one received frame (ble_rx_buf, ble_rx_ready): 0xAE right
+    el.usart2.rx_feed(C.key_frame(0xAE))   # behind 0x9C overwrote it before the main loop took it (run 51412474446)
     el.advance(1.0)
     n0 = len(el.ble_rx)
     stimulus(el, 6.0)

@@ -1725,8 +1725,9 @@ ENDFUNC log_build_dated_name
 @ Note      : the flush starts with log_write_prefix (V1i-1, OF-79): log_buf_len = 0 as v2.05, then the prefix of the file's
 @             last sector, so log_buf and the file hold the same bytes from the sector boundary log_flush_start.  A failed
 @             prefix write returns 1 at once (log_row_no, log_pending, log_flush_failed untouched).
-@             With log_header_due set only the header is written (a header flush always has p = 0: log_file_size is 0 then).
-@             Otherwise the rows of ring slots 0..log_pending-1 are written
+@             With log_header_due set the header is written first (a header flush always has p = 0: log_file_size is 0
+@             then), followed in the same flush by the pending rows (V1i-1d; v2.05 wrote the header alone).
+@             The rows of ring slots 0..log_pending-1 are written
 @             in order, each followed by the min/max bookkeeping; a failing row restores log_row_no and sets log_flush_failed.
 @             A flush of a whole ring (pending = 60) counts one more block.  log_pending is cleared at the end; when the read
 @             back fails in every round, log_verify_rounds restores log_pending, log_row_no and log_blocks.
@@ -1749,7 +1750,11 @@ FUNC log_flush_records
     movs    r5, r0                          @ 0801D914 r5 = r0
     uxtb    r5, r5                          @ 0801D916 r5 = u8(r5)
     cmp     r5, #0                          @ 0801D918 compare r5 with 0
-    beq     .Llog_flush_records_D9A0        @ 0801D91A if (r5 == 0) goto 0x801D9A0
+    @ V1i-1d: v2.05 0x0801D91A returned here after the header (goto 0x801D9A0), so the first flush of the file that
+    @ log_force_new_file opens wrote the header alone, the request ended, and log_take_record restarted the ring at slot
+    @ 0 over the 60 rows still pending; the rows now follow the header in the same flush (log_pending 0 at a plain start:
+    @ the loop writes nothing)
+    beq     .Llog_flush_records_D922        @ 0801D91A header written: go on with the pending rows
     movs    r0, r5                          @ 0801D91C r0 = r5
     uxtb    r0, r0                          @ 0801D91E r0 = u8(r0)
     b       .Llog_flush_records_D9A4        @ 0801D920 goto 0x801D9A4
@@ -1814,7 +1819,7 @@ FUNC log_flush_records
     movs    r0, #0                          @ 0801D998 r0 = 0
     ldr.w   r1, =log_pending                @ 0801D99A r1 = &log_pending
     str     r0, [r1]                        @ 0801D99E u32 [log_pending] = r0
-.Llog_flush_records_D9A0:               @ v2.05 0x0801D9A0, reached from 0x0801D91A
+.Llog_flush_records_D9A0:               @ v2.05 0x0801D9A0, reached from 0x0801D91A in v2.05; V1i-1d: fall-through only
     movs    r0, r5                          @ 0801D9A0 r0 = r5
     uxtb    r0, r0                          @ 0801D9A2 r0 = u8(r0)
 .Llog_flush_records_D9A4:               @ v2.05 0x0801D9A4, reached from 0x0801D920, 0x0801D972; V1i-1 also a failed log_write_prefix

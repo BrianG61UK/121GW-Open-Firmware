@@ -304,6 +304,12 @@
     .equ BB_R_SIZE,     7
     .equ BB_R_OSC,      8
     .equ BB_R_WFAIL,    9
+    .equ BB_R_OURS19,   10                  @ BM-1e C1: our firmware, the last good settings record says 19200
+    .equ BB_R_OURS115,  11                  @ BM-1e C1: our firmware, the last good settings record says 115200
+    .equ BB_R_OURSNONE, 12                  @ BM-1e C1: our firmware (mark at 0x1F020), no good record: its default 19200
+    .equ BB_P62,        0xF000              @ CODE address of flash 0x1F000 (page 62) with FMAP 3
+    .equ BB_REC,        36                  @ settings record size (ble-module src/flash.c RECORD)
+    .equ BB_SLOTS,      56                  @ records in a 2 KB page (0x800 / 36)
 
     .section .bss_port.blewrite, "aw", %nobits
     .balign 4
@@ -330,6 +336,8 @@ ble_baud_fast:  .space 1                    @ 1: USART2 at 115200, 0: 19200 (rea
 ble_module_ours: .space 1                   @ BM-2z: 1 = the module runs our firmware (bb_probe found the mark of its
                                             @ settings record at 0x1F020): bytes to it back to back (ble/usart.s
                                             @ ble_tx_pump); 0 = the E1g gap after each byte (original firmware, unknown)
+    .balign 4
+bb_rec:         .space BB_REC               @ BM-1e R1: one settings record of our module firmware, read by bb_ours_speed
 ble_tx_pause:   .space 1                    @ BM-2z: 1 = the gap again until SYSCLK is MSI once more (set by
                                             @ ble_tx_drain_lock, cleared in sys/clock.s and brd/stop.s at SW = MSI)
 bw_src:         .space 1                    @ page source of bw_burst / bw_ram_check / bwf_session 4: 0 the file, 1 the
@@ -577,6 +585,233 @@ ENDFUNC bb_fail
     .ltorg
 
 @ -----------------------------------------------------------------------------
+@ bb_rec_good - the record in bb_rec checked as ble-module src/flash.c record_good / set_valid do
+@ In       : - (bb_rec holds 36 bytes)
+@ Out      : r0 = 0 not good, 1 good with baud 19200 (byte 5 = 0), 2 good with baud 115200 (byte 5 = 1)
+@ Clobbers : r0-r3, r12, flags
+@ Stack    : 0
+@ RAM      : reads bb_rec
+@ Context  : main only
+@ Note     : byte 0 = 24 (sizeof struct settings), byte 1 = 1 (FORMAT), bytes 32..35 = 5A A5 C3 3C, bytes 28..29 =
+@            CRC-16 (poly 0x1021, init 0xFFFF, no reflection) of bytes 0..27, low byte first; power (byte 4) 0..15 or
+@            0xFF, baud (byte 5) 0 or 1, name length (byte 6) 1..18 (flash.c:212-227, tools/mkimage.py crc16).
+@ -----------------------------------------------------------------------------
+LFUNC bb_rec_good
+    ldr r3, =bb_rec
+    ldrb r0, [r3]
+    cmp r0, #24
+    bne .Lbrg_bad
+    ldrb r0, [r3, #1]
+    cmp r0, #1
+    bne .Lbrg_bad
+    ldr r0, [r3, #32]
+    ldr r1, =BB_MARK
+    cmp r0, r1
+    bne .Lbrg_bad
+    ldrb r0, [r3, #4]
+    cmp r0, #15
+    bls 1f
+    cmp r0, #0xFF
+    bne .Lbrg_bad
+1:  ldrb r0, [r3, #5]
+    cmp r0, #1
+    bhi .Lbrg_bad
+    ldrb r0, [r3, #6]
+    subs r0, r0, #1
+    cmp r0, #17
+    bhi .Lbrg_bad                           @ name length outside 1..18
+    ldr r12, =0x1021
+    ldr r0, =0xFFFF                         @ r0 = crc
+    movs r1, #0                             @ r1 = byte index
+2:  ldrb r2, [r3, r1]
+    eor r0, r0, r2, lsl #8
+    movs r2, #8
+3:  lsls r0, r0, #1
+    tst r0, #0x10000
+    it ne
+    eorne r0, r0, r12                       @ bit 15 was set: shift and xor the polynomial
+    uxth r0, r0
+    subs r2, r2, #1
+    bne 3b
+    adds r1, r1, #1
+    cmp r1, #28
+    bne 2b
+    ldrb r1, [r3, #28]
+    ldrb r2, [r3, #29]
+    orr r1, r1, r2, lsl #8
+    cmp r0, r1
+    bne .Lbrg_bad
+    ldrb r0, [r3, #5]
+    adds r0, r0, #1
+    bx lr
+.Lbrg_bad:
+    movs r0, #0
+    bx lr
+ENDFUNC bb_rec_good
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ bb_ours_speed - BM-1e R1 / C2: is the module ours, and which speed its settings give
+@ In       : - (debug mode open: bd_open done, CPU halted)
+@ Out      : r0 = 0 not ours, 1 ours at 19200, 2 ours at 115200, 3 ours with no good record (its default 19200);
+@            r1 = 0 read, 1 a debug command got no answer (r0 = 0 then)
+@ Clobbers : r0-r3, r12, flags
+@ Stack    : 24 bytes (r3-r7, lr), and what bw_dptr / bw_code_byte use
+@ RAM      : writes bb_rec
+@ Context  : main only
+@ Note     : MOV FMAP,#3, then the 56 slots from the last one (0x1F000 + 36 * 55) down to the first: a slot whose
+@            byte 0 is 0xFF is skipped, any other slot is read whole and checked (bb_rec_good); the first good one
+@            found is the last good one in slot order, the record set_load takes (flash.c:241-248: it keeps the last
+@            good one of all 56).  None good: the mark at 0x1F020 decides between 3 and 0.  Read-only commands only
+@            (MOV FMAP, MOV DPTR, CLR A, MOVC A,@A+DPTR, INC DPTR).
+@ -----------------------------------------------------------------------------
+LFUNC bb_ours_speed
+    push {r3, r4, r5, r6, r7, lr}
+    BW_DO bb_c_fmap3, .Lbos_fail
+    movs r4, #(BB_SLOTS - 1)                @ r4 = slot
+.Lbos_slot:
+    movs r1, #BB_REC
+    ldr r0, =BB_P62
+    mla r5, r4, r1, r0                      @ r5 = CODE address of the slot
+    mov r0, r5
+    bl bw_dptr
+    cmp r1, #0
+    bne .Lbos_fail
+    bl bw_code_byte
+    cmp r1, #0
+    bne .Lbos_fail
+    cmp r0, #0xFF
+    beq .Lbos_next                          @ byte 0 never written: no record here
+    mov r0, r5
+    bl bw_dptr
+    cmp r1, #0
+    bne .Lbos_fail
+    movs r6, #0                             @ r6 = index in bb_rec
+    ldr r7, =bb_rec
+1:  bl bw_code_byte
+    cmp r1, #0
+    bne .Lbos_fail
+    strb r0, [r7, r6]
+    adds r6, r6, #1
+    cmp r6, #BB_REC
+    bne 1b
+    bl bb_rec_good
+    cmp r0, #0
+    bne .Lbos_done                          @ 1 or 2: the speed of the last good record
+.Lbos_next:
+    subs r4, r4, #1
+    bpl .Lbos_slot
+    BW_DO bb_c_dptr_mark, .Lbos_fail        @ no good record: the mark of the first record (BM-2z)
+    movs r5, #0                             @ r5 = shift 0, 8, 16, 24
+    movs r6, #0                             @ r6 = the four bytes, the first in bits 7:0
+2:  bl bw_code_byte
+    cmp r1, #0
+    bne .Lbos_fail
+    lsls r0, r0, r5
+    orrs r6, r6, r0
+    adds r5, r5, #8
+    cmp r5, #32
+    bne 2b
+    ldr r0, =BB_MARK
+    cmp r6, r0
+    ite eq
+    moveq r0, #3                            @ ours, no good record
+    movne r0, #0                            @ another firmware
+.Lbos_done:
+    movs r1, #0
+    pop {r3, r4, r5, r6, r7, pc}
+.Lbos_fail:
+    movs r0, #0
+    movs r1, #1
+    pop {r3, r4, r5, r6, r7, pc}
+ENDFUNC bb_ours_speed
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ bb_apply - BM-1e C2' / F1: the speed and ble_module_ours from the result of bb_ours_speed
+@ In       : r0, r1 = the result of bb_ours_speed; r2 = 1 when bw_raw [0..5] hold the module's page-63 records
+@ Out      : -
+@ Clobbers : r0-r3, r12, flags
+@ Stack    : 8 bytes (r4, lr), and what bb_decide / bb_fail use
+@ RAM      : writes ble_module_ours, ble_baud_fast, bb_result (and bb_ucr, bb_baud through bb_decide / bb_fail)
+@ Context  : main only
+@ Note     : ours (r0 1..3): ble_module_ours = 1, 115200 only for 2, bb_result 10 / 11 / 12.  Read and not ours (r0 0,
+@            r1 0): ble_module_ours = 0 and the page-63 rule (bb_decide on bw_raw), or 19200 with BB_R_WFAIL when
+@            bw_raw was not read.  Not read (r1 1): a module known as ours keeps ble_module_ours and its speed; else the
+@            page-63 rule as for a module that is not ours.  Only a successful read writes ble_module_ours.
+@ -----------------------------------------------------------------------------
+LFUNC bb_apply
+    push {r4, lr}
+    mov r4, r2                              @ r4 = bw_raw valid
+    cbnz r1, .Lba_fail
+    cbz r0, .Lba_not
+    ldr r3, =ble_module_ours
+    movs r1, #1
+    strb r1, [r3]
+    cmp r0, #2
+    ite eq
+    moveq r1, #1
+    movne r1, #0
+    ldr r3, =ble_baud_fast
+    strb r1, [r3]
+    adds r0, r0, #(BB_R_OURS19 - 1)         @ 1, 2, 3 -> 10, 11, 12
+    ldr r3, =bb_result
+    strb r0, [r3]
+    pop {r4, pc}
+.Lba_not:
+    ldr r3, =ble_module_ours
+    movs r1, #0
+    strb r1, [r3]                           @ read and not ours
+    b .Lba_raw
+.Lba_fail:
+    ldr r3, =ble_module_ours
+    ldrb r1, [r3]
+    cbnz r1, .Lba_ret                       @ known as ours: its speed kept
+.Lba_raw:
+    cbz r4, .Lba_wfail
+    ldr r0, =bw_raw
+    bl bb_decide                            @ the page-63 rule (original firmware)
+    pop {r4, pc}
+.Lba_wfail:
+    movs r0, #BB_R_WFAIL
+    bl bb_fail                              @ page-63 records not read: 19200
+.Lba_ret:
+    pop {r4, pc}
+ENDFUNC bb_apply
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ bb_switch_on - BM-1e R2: before Bluetooth is switched on, the speed read again from a module known as ours
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, r12, flags
+@ Stack    : 8 bytes (r4, lr), and what bb_probe uses
+@ RAM      : as bb_probe
+@ Context  : main only (fn_0800C51A with ble_enable set, before usart2_init_pf15_high)
+@ Note     : runs bb_probe only when ble_module_ours is 1, the module is off (ble_usart_on 0: no link to break) and
+@            SYSCLK is MSI (RCC_CFGR SWS 00, RM0038 6.3.3; bd_open's delays count MSI cycles); otherwise nothing, the
+@            last speed stays.  So a speed written into the module's settings is followed at the next switch-on
+@            (power-up, wake, long PEAK, the link watch's switch-on).  bb_probe leaves the supply off and PD3..PD5
+@            analog, the state usart2_init_pf15_high starts from.
+@ -----------------------------------------------------------------------------
+FUNC bb_switch_on
+    push {r4, lr}
+    ldr r0, =ble_module_ours
+    ldrb r0, [r0]
+    cbz r0, 1f                              @ not ours: the page-63 speed of the reset probe stands
+    ldr r0, =ble_usart_on
+    ldrb r0, [r0]
+    cbnz r0, 1f                             @ the module is on: nothing to read while it runs
+    ldr r1, =RCC_CFGR
+    ldr r0, [r1]
+    tst r0, #RCC_CFGR_SWS_MASK
+    bne 1f                                  @ not MSI: skipped, the last speed kept
+    bl bb_probe
+1:  pop {r4, pc}
+ENDFUNC bb_switch_on
+    .ltorg
+
+@ -----------------------------------------------------------------------------
 @ bb_probe - D1: the module's baud from its flash, once after the reset
 @ In       : - (Bluetooth not started since the reset; system clock MSI)
 @ Out      : - (ble_baud_fast, bb_result, bb_ucr, bb_baud, ble_module_ours)
@@ -590,16 +825,15 @@ ENDFUNC bb_fail
 @            supply is off); PD3..PD5 analog as after usart2_deinit_pf15_low (bd_open drove PD4 low).  Read-only:
 @            BB_CMD commands only.  On a meter without the bodge DD reads high (open pin with its pull-up): GET_CHIP_ID
 @            gets no answer, result 5, 19200.
-@ BM-2z    : after the six bytes, MOV DPTR,#0xF020 and four CODE bytes: 5A A5 C3 3C (the mark of the first settings
-@            record of our module firmware, ble-module src/flash.c; the original firmware holds FF there) sets
-@            ble_module_ours = 1.  That read is its own step: its failure leaves ble_module_ours = 0 and the result,
-@            baud and records as the six bytes gave them (design.md "BM-2z revised" G2r, "Critique (BM-2z revised)").
+@ BM-1e    : after the six bytes, bb_ours_speed (our settings records of page 62, else the mark at 0x1F020) and, after
+@            bd_close, bb_apply: our module -> the speed of its last good settings record (bb_result 10 / 11 / 12);
+@            not ours -> the page-63 rule as before (design.md "BM-1e revised" R1, C1, C2', F1).  A failure of the
+@            read leaves a module known as ours at its speed (bb_result the failure); ble_module_ours is written only
+@            by a successful read (before BM-1e it was cleared at the entry).  Also called by fn_0800C51A at every
+@            switch-on of Bluetooth when the module is known as ours (R2).
 @ -----------------------------------------------------------------------------
 FUNC bb_probe
     push {r4, r5, r6, lr}
-    ldr r0, =ble_module_ours
-    movs r1, #0
-    strb r1, [r0]                           @ BM-2z: not ours until the mark is read
     bl bd_open
     mov r4, r0                              @ r4 = result (2, 3, 5 of bd_open)
     cmp r0, #0
@@ -629,24 +863,10 @@ FUNC bb_probe
     adds r5, r5, #1
     cmp r5, #6
     bne 1b
-    movs r4, #0                             @ the six bytes read: the result stands whatever the mark read gives
-    BW_DO bb_c_dptr_mark, .Lbb_close        @ BM-2z: the mark of our firmware's first settings record
-    movs r5, #0                             @ r5 = shift 0, 8, 16, 24
-    movs r6, #0                             @ r6 = the four bytes, the first in bits 7:0
-3:  bl bw_code_byte
-    cmp r1, #0
-    bne .Lbb_close                          @ not read: ble_module_ours stays 0
-    lsls r0, r0, r5
-    orrs r6, r6, r0
-    adds r5, r5, #8
-    cmp r5, #32
-    bne 3b
-    ldr r0, =BB_MARK
-    cmp r6, r0
-    bne .Lbb_close                          @ another firmware: ble_module_ours stays 0
-    ldr r0, =ble_module_ours
-    movs r1, #1
-    strb r1, [r0]
+    movs r4, #0                             @ the six bytes read: the page-63 result stands for a module not ours
+    bl bb_ours_speed                        @ BM-1e R1: our settings records, else the mark
+    mov r5, r0                              @ r5, r6 = its result for bb_apply after bd_close
+    mov r6, r1
 .Lbb_close:
     bl bd_close                             @ RESET low, supply off, 100 ms, pins analog
     ldr r0, =GPIOD_BASE
@@ -654,10 +874,18 @@ FUNC bb_probe
     bl brd_gpio_init                        @ PD3, PD4, PD5 analog: the state of a stopped link
     cmp r4, #0
     bne 1f
-    ldr r0, =bw_raw
-    bl bb_decide
+    mov r0, r5
+    mov r1, r6
+    movs r2, #1                             @ bw_raw holds the six bytes
+    bl bb_apply
     pop {r4, r5, r6, pc}
-1:  mov r0, r4
+1:  ldr r0, =ble_module_ours
+    ldrb r0, [r0]
+    cbz r0, 2f
+    ldr r0, =bb_result
+    strb r4, [r0]                           @ known as ours: the failure shown, its speed kept (BM-1e C2')
+    pop {r4, r5, r6, pc}
+2:  mov r0, r4
     bl bb_fail
     pop {r4, r5, r6, pc}
 ENDFUNC bb_probe
@@ -2019,17 +2247,14 @@ LFUNC bw_core
     beq 6f                                  @ page 63 not erased: its records as bw_raw holds them
     cmp r4, #BW_R_DONE
     bne 1f
-6:  ldr r0, =bw_raw
-    ldrb r1, [r0, #6]
-    cbz r1, 1f                              @ the six record bytes not read
-    bl bb_decide                            @ D1 from both records of the module
+6:  bl bb_ours_speed                        @ BM-1e R1 / F1: the module read again (still in debug mode)
+    ldr r2, =bw_raw
+    ldrb r2, [r2, #6]                       @ the six page-63 bytes read by this write
+    bl bb_apply                             @ ours: its settings' speed; else the page-63 rule (D1)
     b 2f
 1:  movs r0, #BB_R_WFAIL
     bl bb_fail                              @ page 63 erased and not read back equal: 19200
-2:  cbz r5, 4f                              @ no erase command sent: the module's firmware as it was
-    ldr r0, =ble_module_ours
-    movs r1, #0
-    strb r1, [r0]                           @ BM-2z G5r: written, its firmware not read again: the gap until power-on
+2:
 4:  bl bd_close                             @ power cycle, RESET low until the supply is off
     cbnz r7, 3f
     bl usart2_init_pf15_high                @ key code: module on from a power-on reset, the link up at the D1 baud
@@ -2602,6 +2827,10 @@ ENDFUNC bw_marker_any
 LFUNC bwf_core
     push {r3, r4, r5, r6, r7, lr}
     mov r7, r0                              @ r7 = mode
+    ldr r1, =bd_result
+    ldrb r2, [r1, #1]
+    adds r2, r2, #1
+    strb r2, [r1, #1]                       @ BM-1e C5': bd_runs (STATUS 120 high byte) + 1 (0xBC and bw_boot)
     movs r0, #0
     ldr r1, =bw_page
     strb r0, [r1]
@@ -2709,18 +2938,15 @@ LFUNC bwf_core
 7:  movs r0, #2
     ldr r1, =bwf_mark_name
     bl bw_mark                              @ 0:BLEF.RUN deleted (return ignored: none exists after a key-mode 34)
-    ldr r0, =bw_raw
-    ldrb r1, [r0, #6]
-    cbz r1, 6f                              @ the six record bytes not read
-    bl bb_decide                            @ D1 from the module's records (page 63, never written here)
+    bl bb_ours_speed                        @ BM-1e R1 / F1: the written module read again (still in debug mode)
+    ldr r2, =bw_raw
+    ldrb r2, [r2, #6]                       @ the six page-63 bytes read by this write
+    bl bb_apply                             @ ours: its settings' speed; an original image: page 63's (D1)
     b 5f
 8:  cbz r5, 5f                              @ no erase command sent: D1 as it was
-6:  movs r0, #BB_R_WFAIL
+    movs r0, #BB_R_WFAIL
     bl bb_fail                              @ 19200
-5:  cbz r5, 4f                              @ no erase command sent: the module's firmware as it was
-    ldr r0, =ble_module_ours
-    movs r1, #0
-    strb r1, [r0]                           @ BM-2z G5r: written, its firmware not read again: the gap until power-on
+5:
 4:  bl bd_close                             @ RESET low until the supply is off
     cmp r4, #BW_R_WDONE
     beq 1f
