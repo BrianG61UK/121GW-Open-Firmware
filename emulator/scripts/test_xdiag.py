@@ -20,7 +20,7 @@ arrive (overrun, RM0038 27.3.3), as test_ble_overrun.py does.  Bluetooth on (lon
   T5 0x95: F9 of 20 bytes, XOR ok, every value as expected (rx_bytes = every byte fed since 0x93, the exact error
      counts, tx_q_full equal to the RAM counter, battery equal to pwr_bat_cv)
   T6 page Ld: STATUS 40 .. 48 equal the F9 values (rx_bytes plus the bytes of the STATUS packets themselves), a packet
-     with a wrong CRC is answered with status 1 and bft_crc_bad becomes 1, index 117 is refused (status 3)
+     with a wrong CRC is answered with status 1 and bft_crc_bad becomes 1, index 125 is refused (status 3)
   T7 0x94 (sent after leaving the page): echoed; bytes fed afterwards are not counted (STATUS 40 on the page again
      shows the old value plus the 5 bytes of the 0x94 frame), 0x95 is echoed only
 The helpers are those of test_backlight_timer.py.
@@ -79,7 +79,7 @@ def run_tests(image):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     T.check('Bluetooth on', T.rd(e, ADDR_BLE_ON) == 1)
     T.check('counting is off after reset (RAM flag 0)', T.rd(e, sym['xd_on']) == 0)
@@ -180,6 +180,10 @@ def run_tests(image):
     T.check('tx_q_full counted at least once', T.rd(e, sym['xd_tx_q_full'], 2) >= 1, repr(counters(e, sym)))
 
     print('T5 0x95: the frame F9')
+    quiet = -1
+    while quiet != len(e.ble_rx):                    # start in a pause between two status frames
+        quiet = len(e.ble_rx)
+        e.advance(0.02)
     n0 = len(e.ble_rx)
     got = ask(e, key_frame(0x95))
     rx += 5
@@ -218,9 +222,13 @@ def run_tests(image):
     T.check('wrong CRC: status 1', a is not None and a[1] == 1, repr(a))
     a = link.send(btft.status_packet(46), timeout=3.0)
     T.check('STATUS 46 (bft_crc_bad) = 1', a is not None and a[1] == 0 and a[2] == 1, repr(a))
-    a = link.send(btft.status_packet(117), timeout=3.0)
-    T.check('STATUS 117 is refused (status 3; 49 .. 55 are the clock measurement, test_msical.py, 56 .. 116 the card read'
-            ' diagnosis, test_sd_read_stall.py; BFT_DIAG_N 117, firmware/src/ble/bft.s)',
+    # the build with BLE_BAUD_PROBE=1 adds STATUS 125 .. 127 (BM-1t write and probe results, bft.s BFT_DIAG_N0 + 3);
+    # its map names the object folder build/obj/BLE_BAUD_PROBE=1
+    end = 128 if 'BLE_BAUD_PROBE=1' in open(map_path).read() else 125
+    a = link.send(btft.status_packet(end), timeout=3.0)
+    T.check('STATUS %d is refused (status 3; 49 .. 55 are the clock measurement, test_msical.py, 56 .. 116 the card read'
+            ' diagnosis, test_sd_read_stall.py, 117 .. 119 the flow control, 120 .. 124 the BLE112 read-out, test_flow.py,'
+            ' 125 .. 127 with BLE_BAUD_PROBE=1 the BLE112 write and probe; BFT_DIAG_N, firmware/src/ble/bft.s)' % end,
             a is not None and a[1] == 3, repr(a))
     a = link.send(btft.status_packet(40), timeout=3.0)
     rx_ld = a[2]                                     # includes the packet itself

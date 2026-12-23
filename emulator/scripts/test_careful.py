@@ -64,7 +64,7 @@ def boot(image):
     e.usart2.on_tx.append(lambda b: e.ble_rx_times.append(float(e.m.elapsed_s())))
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     return e
 

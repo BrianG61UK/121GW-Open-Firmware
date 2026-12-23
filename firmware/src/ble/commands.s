@@ -44,6 +44,14 @@
     .equ BLE_DUPOFF_CODE,   0x98             @ IMP-50 (removed by IMP-62): accepted, does nothing
     .equ BLE_L2ON_CODE,     0xA8             @ IMP-62: link 2 on (ble/link2.s)
     .equ BLE_PACE0_CODE,    0xAA             @ IMP-62: 0xAA..0xB2 the block pace (index 0..8 into l2_pace_tab)
+    .equ BLE_BDUMP_CODE,    0xB3             @ BW-3: read the BLE112 flash into 0:BLE112.BIN (F4 42 33 42 33; ble/bledump.s)
+    .equ BLE_BWRITE_CODE,   0xB4             @ BM-1t / BM-1n, build switch BLE_BAUD_PROBE = 1 only: write pages 62 / 63
+                                             @ of the BLE112 flash from 0:BLEW.BIN (F4 42 34 42 34; ble/blewrite.s bw_run).  With the
+                                             @ switch 0 the code is not handled here and reaches the key routine as before
+    .equ BLE_BFULL_CODE,    0xBC             @ BM-2w, build switch BLE_BAUD_PROBE = 1 only: write the whole BLE112 flash
+                                             @ (pages 0..62) from 0:BLEF.BIN (F4 42 43 42 43; ble/blewrite.s bwf_run)
+    .equ BLE_BDMAP0_CODE,   0xB6             @ BW-9: 0xB6..0xBB the same read-out with the role map 0..5 (RESET, DC, DD
+                                             @ over PE14 / PF12 / PA0; ble/bledump.s bd_maps)
     .equ BLE_FECON_CODE,    0x9D             @ IMP-60 (removed by IMP-62): accepted, does nothing
     .equ BLE_FECOFF_CODE,   0x9E             @ IMP-60 (removed by IMP-62): accepted, does nothing
     .equ BLE_RATE4_CODE,    0xA1             @ IMP-61 (removed by IMP-62): 0xA1..0xA4 accepted, do nothing
@@ -105,7 +113,9 @@ ENDFUNC fn_0800C308
 @            off, counters frame F9; IMP-44), 0x96 by sys/msical.s (clock measurement frame FA; IMP-46), 0x97 / 0x98 careful mode on / off (each status
 @            frame twice, ble/usart.s; IMP-50).  A frame rejected for its checksum (F8) or its unequal code pairs (F4) is
 @            counted in xd_bad_frames.  0xB5: a meter-API packet (IMP-65), handed to api_packet (ble/bfapi.s) without
-@            an echo.  Any other first byte is ignored.
+@            an echo.  Any other first byte is ignored.  Key codes 0xB3 and 0xB6..0xBB: the BLE112 read-out
+@            (ble/bledump.s bd_run); 0xB4 in the build with BLE_BAUD_PROBE = 1 only: the BLE112 page 62 / 63 write
+@            (ble/blewrite.s bw_run, BM-1t, BM-1n); 0xBC in that build only: the whole BLE112 flash write (bwf_run, BM-2w).
 @ -----------------------------------------------------------------------------
 FUNC fn_0800C332
     push {r3, r4, r5, r6, r7, r8, r9, r10, r11, lr} @ 0800C332
@@ -264,7 +274,30 @@ FUNC fn_0800C332
     mov r0, r1
     bl l2_set_pace                          @ 0xAA..0xB2: the block pace of link 2
     b .L0800C46C
-10: cmp r0, #BLE_DUPON_CODE                 @ codes of removed features (IMP-50, IMP-60, IMP-61): accepted, nothing done;
+10: cmp r0, #BLE_BDUMP_CODE
+    bne 15f
+    movs r0, #0
+    bl bd_run                               @ 0xB3: BW-3, the BLE112 flash to 0:BLE112.BIN (ble/bledump.s), map 0
+    b .L0800C46C
+15:
+.if BLE_BAUD_PROBE
+    cmp r0, #BLE_BWRITE_CODE
+    bne 16f
+    bl bw_run                               @ 0xB4: BM-1t / BM-1n, pages 62 / 63 from 0:BLEW.BIN (ble/blewrite.s)
+    b .L0800C46C
+16: cmp r0, #BLE_BFULL_CODE
+    bne 17f
+    bl bwf_run                              @ 0xBC: BM-2w, pages 0..62 from 0:BLEF.BIN (ble/blewrite.s)
+    b .L0800C46C
+17:
+.endif
+    subs r1, r0, #BLE_BDMAP0_CODE
+    cmp r1, #5
+    bhi 14f
+    mov r0, r1
+    bl bd_run                               @ 0xB6..0xBB: BW-9, the read-out with role map 0..5
+    b .L0800C46C
+14: cmp r0, #BLE_DUPON_CODE                 @ codes of removed features (IMP-50, IMP-60, IMP-61): accepted, nothing done;
     beq .L0800C46C                          @ they must not reach the key routine (a remote key restarts the backlight
     cmp r0, #BLE_DUPOFF_CODE                @ countdown and clears a pending message)
     beq .L0800C46C
@@ -423,7 +456,7 @@ ENDFUNC fn_0800C470
 @ RAM      : reads ble_enable
 @ Spec     : analysis/ble_packet.md 1
 @ Deviation: OF-11: the first status frame is built before it can be transmitted
-@ Note     : ble_enable set: usart2_init_19200_pf15_high, then (OF-11) fn_0800C5D2 builds a frame, so the first
+@ Note     : ble_enable set: usart2_init_pf15_high, then (OF-11) fn_0800C5D2 builds a frame, so the first
 @            transmission at the next TIM2 count 50 never carries old buffer contents; ble_enable clear:
 @            usart2_deinit_pf15_low.  Finally the BT annunciator is updated (fn_08019D2C(1)).
 @ -----------------------------------------------------------------------------
@@ -435,7 +468,8 @@ FUNC fn_0800C51A
     ldrb r0, [r0, #0x0]                     @ 0800C522  r0 = ble_enable
     cmp r0, #0x0                            @ 0800C524  compare ble_enable with 0
     beq .L0800C52E                          @ 0800C526  if ble_enable == 0
-    bl usart2_init_19200_pf15_high          @ 0800C528  power the BLE module and start USART2 at 19200 baud [r0=ble_enable]
+    bl usart2_init_pf15_high                @ 0800C528  power the BLE module and start USART2 at 19200 baud (BM-1t build:
+                                            @ 115200 when ble_baud_fast is set) [r0=ble_enable]
     bl fn_0800C5D2                       @ OF-11: build a frame now (v2.05 builds only at TIM2 count 40)
     b .L0800C532                            @ 0800C52C
 .L0800C52E:  @ reached from 0800C526 beq (ble_enable == 0)

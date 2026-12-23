@@ -28,8 +28,8 @@
     .equ FW_VER_C0, 'F'
     .equ FW_VER_C1, '-'
     .equ FW_VER_C2, '1'
-    .equ FW_VER_C3, '4'
-    .equ FW_VER_C4, '6'
+    .equ FW_VER_C3, '5'
+    .equ FW_VER_C4, '0'
 
     @ DEBUG = 1 sets DBGMCU_CR DBG_SLEEP | DBG_STOP | DBG_STANDBY at every start as v2.05 does (0x0801BEF8).
     @ Production (0) leaves DBGMCU_CR alone so STOP is the true low-current STOP (NF-18, RM0038 30.16.3).
@@ -37,8 +37,9 @@
     .equ DEBUG, 0                       @ SWITCH DEBUG default 0 (NF-18)
     .endif
 
-    @ BLE_AT_POWERUP = 1 switches Bluetooth on at every power-up as a long PEAK does (ble/blcmd.s blcmd_ble_on), so a
-    @ computer can reach a development build without a key press.  Production (0): off at power-up, as v2.05.
+    @ BLE_AT_POWERUP = 1 switches Bluetooth on at every start as a long PEAK does (ble/blcmd.s blcmd_ble_on): power-on,
+    @ every restart, the start after an update by card or Bluetooth (owner 2026-12-23: "bt on on every start", from
+    @ F-1.48).  0: off at power-up as v2.05, on only after an update over Bluetooth (sys_bt_note, IMP-53).
     @ SD_READ_ONLY = 1 leaves the card write path out of sd/sdcard.s and sd/diskio.s (block write, write wait, stop,
     @ ACMD22, disk_write, the write-timeout diagnosis): the bootloader, which only reads the card, assembles its own
     @ copies of the two files with it (bootloader/Makefile).  The firmware is built with 0.
@@ -47,7 +48,7 @@
     .endif
 
     .ifndef BLE_AT_POWERUP
-    .equ BLE_AT_POWERUP, 0              @ SWITCH BLE_AT_POWERUP default 0 (development builds only)
+    .equ BLE_AT_POWERUP, 1              @ SWITCH BLE_AT_POWERUP default 1 (Bluetooth on at every start)
     .endif
 
     @ MPU_GUARD = 1 makes program flash 0x08000000..0x0807FFFF and the option-byte page 0x1FF80000..0x1FF800FF
@@ -68,6 +69,16 @@
     @ experiment, key codes 0xA5 / 0xA6 / 0xA7, results on page Ld STATUS 56..120 (owner 2026-11-09 / 11-10).
     .ifndef HY_DIAG
     .equ HY_DIAG, 0                     @ SWITCH HY_DIAG default 0 (diagnostic image is never released)
+    .endif
+
+    @ BLE_BAUD_PROBE = 1 builds the image for the owner's meter with the BLE112 debug bodge (design.md "BM-1t revised",
+    @ owner 2026-12-18: "Build switch, my meter"): once after each reset the module's UART baud is read from its flash
+    @ (0x1FF07..0x1FF09) over the debug interface and USART2 runs at 115200 or 19200 to match (ble/blewrite.s bb_probe,
+    @ ble/usart.s usart2_init_pf15_high); the key code 0xB4 writes page 63 of the module's flash from 0:BLEW.BIN
+    @ (ble/blewrite.s bw_run); page Ld STATUS 125..127 report both.  Release (0): 19200, the module is never touched at
+    @ power-on, no write command.
+    .ifndef BLE_BAUD_PROBE
+    .equ BLE_BAUD_PROBE, 0              @ SWITCH BLE_BAUD_PROBE default 0 (BM-1t: the owner's bodged meter only)
     .endif
 
 @ -----------------------------------------------------------------------------

@@ -221,12 +221,16 @@ FUNC sys_pll_session
     subs r4, r4, #1
     bne 3b
     b .Lsps_fail
-4:  ldr r1, [r3]
+4:  bl ble_tx_drain_lock                    @ BW-2: no byte held by CTS goes out after the switch (wrong baud rate);
+    mov r4, r0                              @ returns with interrupts masked, r4 = PRIMASK to restore (r4 is set again
+    ldr r3, =RCC_CFGR                       @ below); r3 reloaded (the call clobbers r0-r3)
+    ldr r1, [r3]
     bic r1, r1, #(RCC_CFGR_HPRE_MASK | RCC_CFGR_SW_MASK)
     orr r1, r1, #(RCC_CFGR_HPRE_DIV2 | RCC_CFGR_SW_PLL)
     str r1, [r3]                            @ SW = PLL and HCLK = SYSCLK / 2 in one write: MSI 4.194 MHz -> 16 MHz -> 32 MHz,
                                             @ each step below 4 x (RM0038 6.2.7 note, datasheet Table 4 note 2: VCORE
                                             @ drop); two writes would pass through MSI / 2 = 2.1 MHz -> 16 MHz (7.6 x)
+    msr primask, r4                         @ BW-2: interrupts as before the drain
     ldr r4, =SYS_WAIT_POLLS
 5:  ldr r1, [r3]
     and r1, r1, #RCC_CFGR_SWS_MASK
@@ -236,6 +240,11 @@ FUNC sys_pll_session
     bne 5b
     movs r0, #RCC_CFGR_SW_MSI
     bl fn_0801FE06                          @ the switch did not complete: back to MSI
+.if BLE_BAUD_PROBE
+    ldr r1, =ble_tx_pause
+    movs r0, #0
+    strb r0, [r1]                           @ BM-2z G3r: on MSI the pump sends to our module back to back again
+.endif
     bl sys_hclk_div1                        @ and HCLK = SYSCLK again
     b .Lsps_fail
 6:  movs r4, #SYS_STEP_LOOPS                @ at least 5 us at 16 MHz between the two changes (RM0038 6.2.7 note)
@@ -312,6 +321,11 @@ FUNC sys_clock_select
 .Lscs_hsi_ok:
     movs r0, #RCC_CFGR_SW_MSI
     bl fn_0801FE06                          @ SW = MSI, no SWS wait as v2.05 (0x0801BF36)
+.if BLE_BAUD_PROBE
+    ldr r1, =ble_tx_pause
+    movs r0, #0
+    strb r0, [r1]                           @ BM-2z G3r: on MSI the pump sends to our module back to back again
+.endif
     mov r0, #RCC_ICSCR_MSIRANGE_6
     bl fn_0801FDCA                          @ MSIRANGE = 6, 4.194 MHz (0x0801BF3E)
     movs r0, #0
@@ -335,8 +349,12 @@ FUNC sys_clock_select
     bne .Lscs_common                        @ HSE did not start: stay on the present clock (0x0801BF6A)
     bl sys_pll_session                      @ IMP-41: SYSCLK = PLL 32 MHz (r0 = 1), else 0
     cbnz r0, 1f
+    bl ble_tx_drain_lock                    @ BW-2: transmitter idle, interrupts masked, r0 = PRIMASK to restore
+    push {r0, r1}                           @ (two registers: the stack stays 8-byte aligned for the call)
     movs r0, #RCC_CFGR_SW_HSE
     bl fn_0801FE06                          @ the PLL did not come up: SW = HSE as v2.05 (0x0801BF6E)
+    pop {r0, r1}
+    msr primask, r0                         @ BW-2: interrupts as before the drain
 1:  movs r0, #0
     bl fn_0801FDE2                          @ HSI off (0x0801BF74)
 .Lscs_common:

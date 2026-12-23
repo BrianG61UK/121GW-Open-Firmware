@@ -53,8 +53,10 @@ brd_policy_refusals:
     .global brd_pin_policy
 brd_pin_policy:
     @ port A: PA11, PA12 outputs; LCD AF11 on PA1..3, PA6..10, PA15; PA4/PA5 ADC analog; analog everywhere
-    @ except PA13/PA14 (SWD, mask 0x9FFF of FUN_0801CA22)
-    .hword 0x1800, 0x0000, 0x87CE, 0x0000, 0x9FFF, 0
+    @ except PA13/PA14 (SWD, mask 0x9FFF of FUN_0801CA22); PA0 push-pull or open-drain output or input, never AF
+    @ (BW-3 / BW-9: a BLE112 debug line of the bodge, any of RESET, DC, DD by the role map, ble/bledump.s; PA0 AF7
+    @ would be a second USART2_CTS, datasheet AF table)
+    .hword 0x1801, 0x0001, 0x87CE, 0x0001, 0x9FFF, 0
     .byte 0xFF, 11, 11, 11, 0xFF, 0xFF, 11, 11, 11, 11, 11, 0xFF, 0xFF, 0xFF, 0xFF, 11
     @ port B: PB6 (NJU6350 CLK) output; PB7 (NJU6350 DATA) open-drain output or input (HW-01); LCD AF11 on
     @ PB0, PB1, PB3..PB5, PB8..PB15
@@ -64,20 +66,25 @@ brd_pin_policy:
     @ (D0) and PC12 (CK), input after sdio_gpio_deinit
     .hword 0x2800, 0x0000, 0x17FF, 0x1100, 0xFFFF, 0
     .byte 11, 11, 11, 11, 11, 11, 11, 11, 12, 11, 11, 0xFF, 12, 0xFF, 0xFF, 0xFF
-    @ port D: PD0, PD1 (PWR_CTL2), PD7 outputs; PD2 SD CMD AF12 or input; PD5/PD6 USART2 AF7; LCD AF11 on
-    @ PD8..PD15
-    .hword 0x0083, 0x0000, 0xFF64, 0x0004, 0xFFFF, 0
-    .byte 0xFF, 0xFF, 12, 0xFF, 0xFF, 7, 7, 0xFF, 11, 11, 11, 11, 11, 11, 11, 11
+    @ port D: PD0, PD1 (PWR_CTL2), PD7 outputs; PD2 SD CMD AF12 or input; PD5/PD6 USART2 AF7; PD3 USART2_CTS and
+    @ PD4 USART2_RTS AF7 (BW-2: the BLE112 flow-control wires of the bodge; no-connect pins on an unmodified board;
+    @ STM32L152ZD datasheet alternate-function table, column USART1/2/3); PD4 also push-pull output (held low before
+    @ the module is powered, in place of a pull-down resistor); LCD AF11 on PD8..PD15
+    .hword 0x0093, 0x0000, 0xFF7C, 0x0004, 0xFFFF, 0
+    .byte 0xFF, 0xFF, 12, 7, 7, 7, 7, 0xFF, 11, 11, 11, 11, 11, 11, 11, 11
     @ port E: PE5, PE7 (buzzer), PE8 (backlight), PE9 (PWR_CTL), PE12, PE13, PE15 outputs; PE10/PE11 fuse
-    @ comparator inputs; LCD AF11 on PE0..PE3
-    .hword 0xB3A0, 0x0000, 0x000F, 0x0C00, 0xFFFF, 0
+    @ comparator inputs; LCD AF11 on PE0..PE3; PE14 open-drain or push-pull output or input (BW-3 / BW-9: a BLE112
+    @ debug line of the bodge, wired to CN2-1 RESET with R60 1k pull-up on the module side, any role by the role map;
+    @ ble/bledump.s)
+    .hword 0xF3A0, 0x4000, 0x000F, 0x4C00, 0xFFFF, 0
     .byte 11, 11, 11, 11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
     @ port H: PH2 output; PH0/PH1 (crystal) analog only
     .hword 0x0004, 0x0000, 0x0000, 0x0000, 0xFFFF, 0
     .byte 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
     @ port F: PF0..PF2 (HY3131 CK, CS, DI), PF4, PF5, PF6 (ENB), PF15 (BLE supply) outputs; PF3 (HY_DO) and PF8
-    @ inputs; PF11, PF13, PF14 and the rest analog
-    .hword 0x8077, 0x0000, 0x0000, 0x0108, 0xFFFF, 0
+    @ inputs; PF11, PF13, PF14 and the rest analog; PF12 push-pull or open-drain output or input (BW-3 / BW-9: a
+    @ BLE112 debug line of the bodge, any of RESET, DC, DD by the role map; ble/bledump.s)
+    .hword 0x9077, 0x1000, 0x0000, 0x1108, 0xFFFF, 0
     .byte 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
     @ port G: dial and key switches, input or analog only
     .hword 0x0000, 0x0000, 0x0000, 0xFFFF, 0xFFFF, 0

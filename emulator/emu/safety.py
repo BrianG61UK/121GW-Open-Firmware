@@ -35,6 +35,14 @@ Three checks run continuously:
        original-firmware behaviour; it is noted once in the log ("HARDWARE SAFETY NOTE") and is not a stop.  The
        violation is the MCU still driving PB7 at a CLK rising edge while the chip drives it (the edge at which the
        data bit is sampled: the firmware cannot read the chip while it drives the line itself).
+     * CC_DD = PA0 (bodge wire to the BLE112's CC2540 debug data P2_1, DC = PF12; design.md "BW revised 2",
+       firmware brd/ccdbg.s): only a test model drives it (scripts/test_flow.py).  The chip drives DD from the DC
+       falling edge that ends the last input byte of a debug command (TI SWRU191D figure 3-4); the firmware turns
+       DD pin to input four instructions after that edge, so both drive the net for that time (no series resistor:
+       the owner, 2026-12-15).  This overlap is noted once ("HARDWARE SAFETY NOTE") and is not a stop; the test
+       bounds it in core cycles.  The violation is the DD pin still a driving output at a DC rising edge while the
+       chip drives DD.  BW-9 (role map, firmware ble/bledump.s): the DD and DC nets are the attributes cc_dd / cc_dc
+       of the instance (default PA0 / PF12); a test that wires its chip model to other pins sets them to that wiring.
      * SD card (schematic CN4, emu/periph/sdio.py docstring: SD_CMD = PD2, SD_D0 = PC8; DAT1..DAT3 go to test points
        only): when the card answers a command it drives CMD, when it sends a data block or holds D0 low while busy
        after a write it drives D0 (PLS 2.00 4.9, 4.3.4); the MCU pin must then not be a GPIO output.
@@ -89,6 +97,7 @@ PUSH_PULL_NETS = {('F', 3): 'HY_DO (HY3131 DO)', ('E', 10): 'FUSE_mA (U5 output)
 LEVEL_NETS = {('G', p): f'PG{p} (dial/key switch)' for p in range(16)}
 EE_DO, EE_CLK = ('B', 7), ('B', 6)          # NJU6350 DATA and CLK (emu/nju6350.py, app.py wiring)
 SD_CMD, SD_D0 = ('D', 2), ('C', 8)
+CC_DD, CC_DC = ('A', 0), ('F', 12)          # bodge: CC2540 debug data and clock (firmware brd/ccdbg.s)
 BLE_RX, BLE_SUPPLY = ('D', 6), ('F', 15)
 
 MODE_OUTPUT = 1
@@ -184,6 +193,8 @@ class Safety:
         self.power_vec = tuple([None] * len(POWER_PINS))
         self._in_write = False
         self.ee_noted = False
+        self.cc_noted = False
+        self.cc_dd, self.cc_dc = CC_DD, CC_DC        # the chip's DD and DC nets (a test may wire them to other pins)
         for letter, port in self.g.items():
             self._wrap_port(letter, port)
             for pin in range(16):
@@ -331,8 +342,23 @@ class Safety:
                      f'DATA ({b._ext[EE_DO[1]]})')
                 self.violate('pin contention', t, 'safety_contention', {'pin': 'PB7', 'text': t})
             return
+        dd, dc = self.cc_dd, self.cc_dc
+        ddname = f'P{dd[0]}{dd[1]}'
+        if key == dc and port.output_level(pin) == 1:
+            a = self.g[dd[0]]
+            if a.output_level(dd[1]) is not None and a._ext[dd[1]] is not None:
+                t = (f'{ddname} still driven ({a.output_level(dd[1])}) at a DC rising edge while the CC2540 drives '
+                     f'DD ({a._ext[dd[1]]})')
+                self.violate('pin contention', t, 'safety_contention', {'pin': ddname, 'text': t})
+            return
         out, ext = port.output_level(pin), port._ext[pin]
         if out is None or ext is None:
+            return
+        if key == dd:
+            if not self.cc_noted:
+                self.cc_noted = True
+                self.m.log.append((self.m.cycles, f'HARDWARE SAFETY NOTE: {ddname} drives {out} while the CC2540 drives '
+                                                  f'DD ({ext}) after a debug command (emu/safety.py)'))
             return
         if key == EE_DO:
             if not self.ee_noted:

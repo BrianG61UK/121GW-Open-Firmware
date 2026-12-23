@@ -292,7 +292,7 @@ def run_tests(image, a_ut, a_uh):
     for code, t in ((16, 123), (17, 500), (2, 123)):
         e = beep_meter(image, {0x14: code, 0x2D: t >> 8, 0x2E: t & 0xFF})
         show_item(e, 10)                             # the threshold page (the frame's sub display follows the page)
-        T.long_press(e, 'PEAK')
+        T.ble_on(e)
         T.check('transfer on', T.rd(e, ADDR_BLE_ON) == 1)
         got = set(frame_values(e, 2.0))
         want = {(0xAA + code, t if code >= 16 else 0)}

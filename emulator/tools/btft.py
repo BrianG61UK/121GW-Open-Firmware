@@ -86,13 +86,15 @@ def status_packet(index):
     return packet(T_STATUS, 0, bytes([index]))
 
 
-def explain_diag(values, stalls=None, stall_regs=None, dips=None, c13=None, rwait=None):
+def explain_diag(values, stalls=None, stall_regs=None, dips=None, c13=None, rwait=None, cts=None):
     """Readable text for the STATUS values 0..25 (ble/bft.s bft_diag_tab; firmware before F-1.10 has 0..20); `stalls`
     is STATUS 56 (F-1.39, D1: read stalls ended with CMD12; values 7..11 hold the state of the last end-wait timeout
     or stall); `stall_regs` is STATUS 57..69 (F-1.40, D3: the registers of the last read stall and the CMD12 answer);
     `dips` is STATUS 70..107 (F-1.42, D5 / D5b: supply dips during card reads, writes and idle time, explain_dips);
     `c13` is STATUS 108..115 (F-1.44, D8: the CMD13 polling of the last stalled sector, explain_c13); `rwait` is
-    STATUS 116 (F-1.45, D8b: read blocks whose end did not come within 250 ms)."""
+    STATUS 116 (F-1.45, D8b: read blocks whose end did not come within 250 ms); `cts` is STATUS 117 .. 119 (BW-2: handler
+    passes that saw the CTS input toggle, held bytes sent with CTSE off before a clock switch, links whose flow control
+    the stall guard switched off)."""
     op, reason = values[3] & 0xFF, values[3] >> 8
     why = {(1, 1): 'read: card did not return to the transfer state (F-1.39 on: the same sector stalled twice)',(1, 2): 'read: SDIO error flag',
            (1, 4): 'read: card did not return to the transfer state after the CMD12 of a stall',
@@ -145,6 +147,11 @@ def explain_diag(values, stalls=None, stall_regs=None, dips=None, c13=None, rwai
         text += '; ' + explain_c13(c13)
     if rwait is not None:
         text += '; %d read block(s) whose end did not come within 250 ms of the read command' % rwait
+    if cts is not None and len(cts) >= 2:
+        text += ('; flow control: %d handler passes saw the module\'s RTS change, %d held byte(s) sent with CTS off'
+                 ' before a clock switch' % (cts[0], cts[1]))
+        if len(cts) >= 3:
+            text += ', switched off %d time(s) because CTS stayed high' % cts[2]
     return text
 
 

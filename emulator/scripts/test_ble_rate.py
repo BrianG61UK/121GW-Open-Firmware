@@ -54,7 +54,7 @@ def run_tests(image, a_rate, a_dbm):
     print('T1 rates')
     e = T.make(image, {0x15: 0})
     dcv(e)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     T.check('transfer on', T.rd(e, ADDR_BLE_ON) == 1)
     e.advance(1.0)
     n = frames(e, 5.0)

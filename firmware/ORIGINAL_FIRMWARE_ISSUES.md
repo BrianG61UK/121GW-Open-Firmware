@@ -90,6 +90,7 @@ semantics, fix waits for owner approval; **by design** = documented, judged inte
 | OF-75 | Display | The DIODE 15 V range shows the bargraph label "5" (full bar 5 V) where full bar is 50 V: the label is taken from the range number, which the 15 V selection does not change | low | fixed |
 | OF-76 | Display | The VA modes (uVA, mVA, VA, AC and DC) never set the bargraph label: the "0" of 50 / 500 stays as the mode before left it (from DCuA "50", from DCmA "5") | low | fixed |
 | OF-77 | Keys | One key pressed in the 2 s after every start and every wake from auto power-off starts a service path: MODE shows CAL1 (then REL: calibration mode), SETUP the date-code editing, MEM the cal.bin menu, RANGE all segments; a MODE pressed by chance after a start shows CAL1 | low | fixed |
+| OF-79 | Logging | The read back of a log flush never reports a differing byte; a flush writes the earlier bytes of its first sector back from one unchecked read; the closing MIN / MAX rows are never read back; a failed read back loses the rows and takes back 60 row numbers and a block whatever was written; logging start keeps rows pending from the run before; the byte copy counter of the write routine is 8 bits | medium | fixed (V1i-1, emulator test passes); rollback case fixed for later attempts on the same file in the same power-on run (V1i-1e, emulator cases 9-13 pass); new file and closing give-up with the flag set repaired on the same card, else SdE09 (V1i-1f, emulator cases 10, 14-17 pass); power loss out of scope, the owner's decision |
 
 ## Details
 ### OF-74 — DIODE 15 V: the bargraph flashes full once per reading
@@ -137,6 +138,77 @@ range 1 (0x0801E296 `cmp r5, #0`, 0x0801E298 `bne`); the display shows "mVA" at 
 (emulator, F-1.36, A jack, 3.0 V and 0.1 A: the "m" segment lit at ranges 0 and 1).  The value of the row is that of
 the display, so at range 1 the row has the number of mVA with the unit VA (GitHub issue 46, a meter on F-1.36).  Port
 (F-1.37): "mVA" at ranges 0 and 1 (`cmp r5, #1`, `bhi`).  Emulator `test_log_va.py` V3.
+
+### OF-79 — the log read back never reports a difference, and what a failed flush does to the rows
+Six faults of the log flush path, v2.05 `FUN_0801D1A8` (one card session), `FUN_0801D48C` (open and seek),
+`FUN_0801D8FC` (rows), `FUN_0801F604` (write bytes), `FUN_0801F6B4` (read back) and `FUN_080109EA` (logging start).
+1. The read back never reports a differing byte.  `FUN_0801F6B4` reads the flush back from `log_flush_start`
+   (0x20007EDC) in blocks of 0x200 bytes and compares each with `log_buf` (0x20001240).  A differing byte sets r4 = 8
+   (0x0801F778) and branches to 0x0801F782, which, r4 being non-zero, goes back to 0x0801F704 and reads the next block
+   without advancing the `log_buf` offset r8; that block's good read clears r4 (0x0801F74A), and after the last block a
+   read of 0 bytes clears it again.  The routine returns 0 for every difference; only a failed open, seek or read or a
+   short read gives 8.  So a byte the card stored wrong stayed in the file.
+2. A flush writes the earlier bytes of its first sector from one unchecked read.  `FUN_0801D48C` seeks to
+   `log_file_size` (0x0801D4D2), inside the file's last sector; FatFs reads that sector into the file buffer at the seek
+   and writes the whole sector back with the flush (port FatFs R0.16: `ff16_file.s` f_lseek 1772-1799, f_write
+   1332-1346), and the read back starts at `log_flush_start` = that position, so a byte of the earlier data that the
+   card sent wrong in that one read was written back wrong and never compared.
+3. The closing MIN / MAX rows are never read back: the closing loop (0x0801D342..0x0801D360) opens, seeks as in 2 and
+   writes them, and the session goes on to the time stamp without `FUN_0801F6B4`.
+4. A failed read back loses the rows.  `FUN_0801D8FC` clears `log_pending` (0x0801D99A) and `log_buf_len` before the
+   read back; on a failure `FUN_0801D1A8` sets `log_file_size` = `log_flush_start` and `log_flush_failed` = 1 and, when
+   `log_row_no` >= 60, takes back 60 row numbers and one block (0x0801D26C..0x0801D2A4), whatever the flush held (a
+   partial ring, or only the header of a file forced after 20 failed sessions, which holds no row).  `log_pending` is not
+   restored, so the next attempt writes no row, reads back 0 bytes and returns 0: the rows of that flush are gone and
+   their numbers are given to later rows.  `log_flush_failed` (0x200080F6) has no reader; it is byte 1 of the root path
+   string, which is rewritten with ':' before use.
+5. `FUN_080109EA` (logging start) resets the counters but not `log_pending`: rows left pending by a run that stopped
+   after 40 failed sessions are written into the next run's file when that run stops with an empty ring.
+6. `FUN_0801F604` copies the bytes into `log_buf` with an 8-bit counter (`uxtb` at 0x0801F616 and 0x0801F622): for a
+   count above 255 the copy loop never ends.  Every v2.05 caller passes at most 11 bytes, so v2.05 never reaches it.
+Port (design V1i-1, `log/files.s`, `log/log.s`): every write of a session (the rows or header write and each closing
+MIN / MAX try) is one flush unit.  Before it `log_save_flush_state` keeps the end of the good data (`log_file_size`, 0
+for a file just created) and `log_pending`, `log_row_no`, `log_blocks`.  On an existing file `log_read_prefix` reads
+the p = `log_file_size` AND 0x1FF bytes of the last sector before the end twice, each with its own open, seek and close
+(a new card read each time), and compares them; a difference or a FatFs error skips the write as a failed seek does
+(code 5, the rows stay pending).  `log_open_and_seek` seeks to the sector boundary `log_file_size` - p, where the seek
+reads nothing, and `log_write_prefix` writes the p bytes first, through the same routine as every row, so `log_buf`
+and the file hold the same bytes from the boundary on.  After the close, `log_verify_rounds` reads the flush back
+(`log_verify_file`, a differing byte now returns 8 at once) and on a failure runs up to 2 rounds of `log_rewrite_flush`
+(the whole `log_buf` written again at `log_flush_start`) and a read back; when every round fails it restores
+`log_file_size` and the three counters saved before the write, sets `log_flush_failed` = 1 as v2.05 and returns 8, and
+the next attempt writes the same rows with the same numbers at the same place.  The closing MIN / MAX tries take the
+same unit; a failed one is one of the 20 tries, and after 20 the MIN / MAX rows are given up and the session ends with
+0 as in v2.05.  Logging start clears `log_pending`.  The copy counter of the write routine is 16 bits (the prefix is
+up to 511 bytes; one fill of `log_buf` is at most 8560 + 511 = 9071 of its 10000 bytes, design V1i-1b).
+`log_bytes_total` counts the prefix bytes a second time; it has no reader.  Nothing truncates the file: after a
+rollback or 20 failed closing tries the directory size can include unchecked bytes past the end of the good data
+(whenever the close of the failed write succeeded); the next session writes over them from that end.  Not changed
+here: after `log_force_new_file` the first attempt on the new file writes only the header and the ring restarts over
+the pending rows (ledger item V1i-1d).  No path of the change writes the EEPROM.  Emulator `test_log_verify.py`
+cases 1-8 (read and write faults by LBA in `emu/sdcard.py`): all pass (2026-12-18).
+Rollback case (V1i-1e): when every round of a flush fails with the fault inside the first sector's earlier bytes
+[s, s + p), the rounds have rewritten those bytes unverified, and two later reads of them agree even where the card
+stored a byte wrong.  `log_read_prefix` now keeps the prefix of its two equal reads in RAM (`log_prefix_good`, with
+`log_prefix_sec` = s and `log_prefix_cnt` = p), and `log_write_prefix` writes that copy.  A rollback whose end of good
+data is that same (s, p) sets `log_prefix_dirty`; the next `log_read_prefix` on the same (s, p) then makes no card read
+and the copy (the bytes of the last flush that read back equal) is written again and read back with the flush; while
+the flag is set the copy is not refreshed, and a flush that reads back equal clears it.  Fixed for every later attempt
+on the same file in the same power-on run.  Emulator cases 9, 9b, 9c, 10-13 and the case 4 additions are written in
+`test_log_verify.py` and pass (2026-12-18: cases 1-10 162 PASS, cases 11-13 40 PASS).
+Repair (V1i-1f): the run moving to a new file with the flag set and the closing loop giving up after 20 tries are
+fixed in the source by `log_repair_prefix`.  `log_force_new_file` and logging start no longer clear the flag and the
+copy; the new-file branch of `log_session_once` (v2.05 0x0801D1D8) writes the copy back into the old file (still named
+by `log_name_ptr`, its end in `log_file_size`) when the flag is set, then clears the flag and the copy before
+`log_select_file`.  At the closing give-up with the flag set the file is closed and the same repair runs; a failed
+repair keeps the flag for the first session of the next run.  The rollback that sets the flag also saves the volume
+serial number of the card from its boot sector (`log_prefix_vsn`), and the repair writes only on a card with that
+serial, to a file of that name at least s + p long, so a swapped or edited card is never written.  A repair that is
+refused or does not read back equal sets `log_error_code` 9, shown as SdE09.  A `log_read_prefix` that meets the flag
+with another (s, p) clears it and reads the card.  Emulator cases C10 (rewritten), C14, C14b, C15, C15b, C16, C17 and
+the C6 / C8 updates in `test_log_verify.py` pass 2026-12-18.  Out of scope, the owner's decision 2026-12-18: a power
+loss while the flag is set; bytes [s, s + p) of the old file can then stay as the card stored them.  In that case the attempt that
+rolled back returned 8 and set `log_flush_failed` (which has no reader, see 4).
 
 
 ### OF-01 — stale index when a table search fails

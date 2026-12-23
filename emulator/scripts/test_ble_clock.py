@@ -48,7 +48,7 @@ def run_tests(image):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     T.check('Bluetooth on', T.rd(e, ADDR_BLE_ON) == 1)
 

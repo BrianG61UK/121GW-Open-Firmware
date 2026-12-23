@@ -13,6 +13,16 @@
 @ the USART baud rate divider was computed for MSI (NF-04).
 @ The receive interrupt also clears an overrun that arrives with RXNE = 0 (OF-71) and feeds the extended link diagnosis
 @ counters (ble/xdiag.s, IMP-44).
+@ BW-2 hardware flow control: USART2 runs with CR3 CTSE and RTSE.  PD3 (USART2_CTS, pull-down) takes the BLE112's RTS
+@ output and PD4 (USART2_RTS) drives its CTS input when the bodge wires are fitted (design.md "BW revised"); on an
+@ unmodified board PD3 is a no-connect pin that the pull-down holds low (clear to send), so nothing changes there.
+@ RM0038 27.6.6 CTSE: "data is only transmitted when the CTS input is asserted (tied to 0)"; a byte written while CTS
+@ is high waits in TDR.  Such a byte must not go out after the card-session clock switch (wrong baud rate), so the
+@ switch first calls ble_tx_drain_lock.  The bodge has no resistors (owner 2026-12-15): PD4 is driven low before the
+@ module is powered, and ble_cts_guard (TIM2, every 500 ms) switches CTS flow control off for the rest of the link when a
+@ byte stays held for 1 s (a module whose RTS pin stays high, e.g. flow control off in its own firmware: then the link
+@ runs as before BW-2).  ble_cts_seen / ble_cts_forced / ble_cts_off count what the flow control did (page Ld STATUS
+@ 117, 118, 119).
 @ Context: main and USART2 interrupt as stated per routine.
 @ =============================================================================
 
@@ -50,6 +60,18 @@
     @ Nothing is sent off MSI (NF-04), so the clock is MSI whenever a gap runs.
     .equ BLE_GAP_PSC,   3
     .equ BLE_GAP_ARR,   597
+    @ BM-1t (build switch BLE_BAUD_PROBE, design.md "BM-1t revised" C): with ble_baud_fast = 1 (ble/blewrite.s) the link
+    @ runs at 115200 baud; the gap is then ARR + 1 = 101 counts = 96.3 us (one 11-bit character at 115200 baud is
+    @ 95.5 us).  USART_Init (fn_0801CAEC) derives BRR from PCLK1 for either rate.
+    .equ BLE_BAUD_SLOW, 19200
+    .equ BLE_BAUD_FAST, 115200
+    .equ BLE_GAP_ARR_FAST, 100
+    @ BW-2 drain bound: one poll of ble_tx_wait_tc is ldrh, and, cmp, beq, subs, bne, at least 8 cycles, so 1000 polls
+    @ last at least 8000 / 4194304 Hz = 1.9 ms on MSI, more than three 11-bit characters at 19200 baud (572.9 us each)
+    .equ BLE_DRAIN_POLLS, 1000
+    .equ BLE_DRAIN_TRIES, 4
+    .equ BLE_CTS_HELD_MAX, 3            @ ble_cts_guard: 3 consecutive 500 ms ticks with a byte held = CTS stuck (>= 1 s)
+    .equ BLE_HWFLOW,    0x0300          @ USART_Init hwflow field = CR3 CTSE (bit 9) | RTSE (bit 8), RM0038 27.6.6
 
     .section .bss_port.ble, "aw", %nobits
     .balign 4
@@ -71,6 +93,25 @@ ble_usart_on:       .space 1            @ 1 between the end of usart2_init and t
 ble_txq_head:       .space 1            @ queue write index (main)
     .global ble_txq_tail
 ble_txq_tail:       .space 1            @ queue read index (USART2 handler)
+    .balign 2
+    .global ble_cts_seen
+ble_cts_seen:       .space 2            @ BW-2: USART2 handler passes that found SR.CTS set (the module's RTS changed
+                                        @ since the last pass), saturating u16; written by the handler only (a toggle
+                                        @ that ble_cts_guard finds first is cleared there and not counted here)
+    .global ble_cts_forced
+ble_cts_forced:     .space 2            @ BW-2: bytes held by CTS that ble_tx_wait_tc sent with CTSE off before a clock
+                                        @ switch, saturating u16; written by main only
+    .global ble_cts_off
+ble_cts_off:        .space 2            @ BW-2: links on which ble_cts_guard switched CTS flow control off, saturating
+                                        @ u16; written by the TIM2 handler only
+    .global ble_cts_held
+ble_cts_held:       .space 1            @ BW-2: consecutive 500 ms ticks that found a byte held with CTS high
+    .balign 2
+ble_cts_last:       .space 2            @ BW revised 3: ble_cts_edges as ble_cts_guard last read it; written by the
+                                        @ TIM2 handler only
+ble_cts_edges:      .space 2            @ F-1.50: the same passes as ble_cts_seen, wrapping u16, for ble_cts_guard (the
+                                        @ saturated diagnostic count stopped showing toggles after 65535); written by
+                                        @ the USART2 handler only
 
     .section .text.ble, "ax", %progbits
 
@@ -78,7 +119,8 @@ ble_txq_tail:       .space 1            @ queue read index (USART2 handler)
 @ ble_sysclk_is_hse - is HSE the system clock?
 @ Replaces : nothing in v2.05 (new, NF-04)
 @ In       : -
-@ Out      : r0 = 1 if RCC_CFGR.SWS is not MSI (SD card access, sys_clock_select(1): PLL, or HSE as v2.05), else 0
+@ Out      : r0 = 1 if RCC_CFGR.SWS or RCC_CFGR.SW is not MSI (SD card access, sys_clock_select(1): PLL, or HSE as
+@            v2.05; SW also covers the switch in progress, BW revised 3 item 2), else 0
 @ Clobbers : r0, flags
 @ Context  : ISR-safe
 @ Spec     : RM0038 6.3.3 RCC_CFGR SWS; DESIGN.md 6.26 NF-04
@@ -86,13 +128,222 @@ ble_txq_tail:       .space 1            @ queue read index (USART2 handler)
 FUNC ble_sysclk_is_hse
     ldr r0, =RCC_CFGR                       @ clock configuration register
     ldr r0, [r0]
-    ands r0, r0, #RCC_CFGR_SWS_MASK         @ SWS bits 3:2 = clock in use
-    cmp r0, #0                              @ 00b = MSI: the baud rate was computed for it (IMP-41: a card session
+    ands r0, r0, #0x0F                      @ SWS bits 3:2 = clock in use, SW bits 1:0 = clock selected (BW revised 3
+                                            @ item 2: SW is written with interrupts masked, SWS follows later; a byte
+                                            @ started in between would run on the wrong clock)
+    cmp r0, #0                              @ both 00b = MSI: the baud rate was computed for it (IMP-41: a card session
     ite ne                                  @ runs on the PLL, v2.05 on HSE: both are "not MSI")
     movne r0, #1                            @ a card-session clock
     moveq r0, #0                            @ MSI
     bx lr
 ENDFUNC ble_sysclk_is_hse
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ ble_tx_idle - is the USART2 transmitter idle (nothing in TDR, nothing on the line)?
+@ Replaces : nothing in v2.05 (new, BW-2)
+@ In       : -
+@ Out      : r0 = 1 idle: USART2 clock off, or UE = 0, or SR.TXE and SR.TC both set; else 0
+@ Clobbers : r0, r1, flags
+@ Context  : any (reads only)
+@ Spec     : RM0038 27.6.1 (TXE: TDR empty; TC: the last frame has left the line), 6.3.10 (APB1ENR)
+@ -----------------------------------------------------------------------------
+FUNC ble_tx_idle
+    ldr r0, =RCC_APB1ENR
+    ldr r0, [r0]
+    tst r0, #RCC_APB1_USART2
+    beq 1f                                  @ clock off: the registers read 0 and nothing can be sent
+    ldr r1, =USART2_BASE
+    ldrh r0, [r1, #USART_CR1]
+    tst r0, #USART_CR1_UE
+    beq 1f                                  @ USART disabled
+    ldrh r0, [r1, #USART_SR]
+    and r0, r0, #(USART_SR_TXE | USART_SR_TC)
+    cmp r0, #(USART_SR_TXE | USART_SR_TC)
+    beq 1f
+    movs r0, #0
+    bx lr
+1:  movs r0, #1
+    bx lr
+ENDFUNC ble_tx_idle
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ ble_tx_wait_tc - wait (bounded) until the USART2 transmitter is idle; a byte that CTS still holds after the bound is
+@                  sent with CTSE off
+@ Replaces : nothing in v2.05 (new, BW-2)
+@ In       : USART2 clock on and UE = 1 (the caller checked ble_tx_idle)
+@ Out      : -
+@ Clobbers : r0-r3, flags
+@ Context  : main
+@ RAM      : ble_cts_forced (+1, saturating, when a held byte was sent with CTSE off)
+@ Spec     : RM0038 27.6.6 CTSE ("0: CTS hardware flow control disabled"; with 1 "data is only transmitted when the
+@            CTS input is asserted"), 27.6.1 TXE / TC; design.md "BW revised" (critique M3)
+@ Note     : After BLE_DRAIN_POLLS polls with TXE = 0 the byte in TDR is held by CTS (the module's RTS is high): CTSE is
+@            cleared, so the transmitter sends it now, on the clock its baud rate was computed for, the same as every
+@            byte before BW-2; then the bounded wait runs once more and CTSE is set again.  ble_cts_guard (TIM2
+@            handler) writes CR3 too, so both read-modify-writes run with interrupts masked; if the guard has
+@            already cleared CTSE, nothing is changed and CTSE stays off for the link.  With TXE = 1 after the bound
+@            (only the shift register busy) nothing is changed: the caller tries again.
+@ -----------------------------------------------------------------------------
+FUNC ble_tx_wait_tc
+    ldr r1, =USART2_BASE
+    ldr r2, =BLE_DRAIN_POLLS
+1:  ldrh r0, [r1, #USART_SR]
+    and r0, r0, #(USART_SR_TXE | USART_SR_TC)
+    cmp r0, #(USART_SR_TXE | USART_SR_TC)
+    beq 9f
+    subs r2, r2, #1
+    bne 1b
+    ldrh r0, [r1, #USART_SR]
+    tst r0, #USART_SR_TXE
+    bne 9f                                  @ TDR empty: no byte is held, only the last one is still on the line
+    mrs r3, primask
+    cpsid i                                 @ CR3 read-modify-write: ble_cts_guard (TIM2) writes CR3 too
+    ldrh r0, [r1, #USART_CR3]
+    tst r0, #USART_CR3_CTSE
+    bne 4f
+    msr primask, r3                         @ the guard has turned flow control off already: leave it off (BW
+    b 9f                                    @ revised 3 item 4); the byte leaves by itself
+4:  bic r0, r0, #USART_CR3_CTSE
+    strh r0, [r1, #USART_CR3]               @ flow control off: the held byte leaves now
+    msr primask, r3
+    ldr r2, =BLE_DRAIN_POLLS
+2:  ldrh r0, [r1, #USART_SR]
+    and r0, r0, #(USART_SR_TXE | USART_SR_TC)
+    cmp r0, #(USART_SR_TXE | USART_SR_TC)
+    beq 3f
+    subs r2, r2, #1
+    bne 2b
+3:  mrs r3, primask
+    cpsid i
+    ldrh r0, [r1, #USART_CR3]
+    orr r0, r0, #USART_CR3_CTSE
+    strh r0, [r1, #USART_CR3]               @ flow control on again (ble_cts_guard does nothing while CTSE is off,
+    msr primask, r3                         @ so it cannot have switched it off in between)
+    ldr r2, =ble_cts_forced
+    ldrh r3, [r2]
+    movw r0, #0xFFFF
+    cmp r3, r0
+    it ne
+    addne r3, r3, #1                        @ saturating at 0xFFFF
+    strh r3, [r2]
+9:  bx lr
+ENDFUNC ble_tx_wait_tc
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ ble_tx_drain_lock - make the USART2 transmitter idle and return with interrupts masked, for a SYSCLK switch
+@ Replaces : nothing in v2.05 (new, BW-2)
+@ In       : -
+@ Out      : r0 = PRIMASK as it was at the call (the caller writes it back with msr primask after its switch);
+@            PRIMASK = 1
+@ Clobbers : r0-r3, r12, flags
+@ Context  : main (sys_pll_session, sys_clock_select before SW = PLL / HSE)
+@ Spec     : design.md "BW revised" (critique M3); RM0038 27.6.6 CTSE
+@ Note     : The idle test and the caller's switch run with interrupts masked, so the pump (USART2 / TIM10 handlers)
+@            cannot write a byte between them; while waiting, interrupts are as the caller had them, so received bytes
+@            are read in time.  After BLE_DRAIN_TRIES tries the switch goes ahead (at most the one byte then on the line
+@            is sent at the wrong rate, as before BW-2).  The pump writes nothing while SYSCLK is not MSI (NF-04).
+@ BM-2z    : build switch BLE_BAUD_PROBE = 1: sets ble_tx_pause first, so bytes that go back to back to our module
+@            take the E1g gap again from the next one on and TXE with TC is seen inside it; sys/clock.s and brd/stop.s
+@            clear it at SW = MSI.
+@ -----------------------------------------------------------------------------
+FUNC ble_tx_drain_lock
+    push {r4, r5, r6, lr}
+.if BLE_BAUD_PROBE
+    ldr r0, =ble_tx_pause
+    movs r1, #1
+    strb r1, [r0]                           @ BM-2z G3r: the pump's next byte takes the gap path: TXE and TC show
+.endif
+    movs r5, #BLE_DRAIN_TRIES
+1:  mrs r6, primask
+    cpsid i
+    bl ble_tx_idle
+    cmp r0, #0
+    bne 9f                                  @ idle: return with interrupts masked
+    msr primask, r6
+    bl ble_tx_wait_tc
+    subs r5, r5, #1
+    bne 1b
+    mrs r6, primask
+    cpsid i                                 @ tries used up: the switch goes ahead
+9:  mov r0, r6
+    pop {r4, r5, r6, pc}
+ENDFUNC ble_tx_drain_lock
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ ble_cts_guard - switch CTS flow control off when a byte stays held (the module's RTS stuck high)
+@ Replaces : nothing in v2.05 (new, BW-2; owner 2026-12-15: no resistors in the bodge)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r2, flags
+@ Context  : TIM2 interrupt, every 500 ms (sys/isr_tim2.s)
+@ RAM      : ble_cts_held, ble_cts_off, ble_cts_last (written here only); reads ble_usart_on, ble_cts_edges
+@ Spec     : RM0038 27.6.1 TXE, 27.6.6 CTSE, 7.3.11 / 7.4.5 (IDR reads the pin also in alternate-function mode)
+@ Note     : A tick counts as held when CTS has not toggled since the last tick (SR.CTS clear, cleared here when
+@            set; ble_cts_edges unchanged, the USART2 handler clears the flag too), CTSE is on, TXE = 0 (a byte waits
+@            in TDR) and PD3 reads high (CTS deasserted): a module that pauses and resumes is never taken for stuck
+@            (BW revised 3 item 1).  BLE_CTS_HELD_MAX consecutive held ticks (at least 1 s) clear CTSE: the held byte and every
+@            later one go out without flow control, as before BW-2, until usart2_init sets CTSE again (next link).  The
+@            CC2540 holds P0_3 as an input with pull-up during its reset and while its own flow control is off
+@            (SWRU191D, critique M2), which this covers on a modified meter without a resistor.  CR3 is written here with
+@            interrupts in the handler's own state; main's CR3 read-modify-writes (ble_tx_wait_tc) mask interrupts.
+@ -----------------------------------------------------------------------------
+FUNC ble_cts_guard
+    ldr r0, =ble_usart_on
+    ldrb r0, [r0]
+    cmp r0, #0
+    beq 8f                                  @ link down: nothing held
+    ldr r1, =USART2_BASE
+    ldrh r0, [r1, #USART_SR]
+    tst r0, #USART_SR_CTS
+    beq 1f
+    movw r0, #(0xFFFF & ~USART_SR_CTS)
+    strh r0, [r1, #USART_SR]                @ CTS toggled since the last tick: the module moves, not stuck (BW revised
+    b 8f                                    @ 3 item 1); 0xFDFF clears the rc_w0 CTS flag only
+1:  ldr r2, =ble_cts_edges
+    ldrh r0, [r2]
+    ldr r2, =ble_cts_last
+    ldrh r2, [r2]
+    cmp r0, r2
+    bne 8f                                  @ the USART2 handler found a toggle since the last tick: not stuck
+    ldrh r0, [r1, #USART_CR3]
+    tst r0, #USART_CR3_CTSE
+    beq 8f                                  @ flow control already off
+    ldrh r0, [r1, #USART_SR]
+    tst r0, #USART_SR_TXE
+    bne 8f                                  @ TDR empty: nothing held
+    ldr r2, =(GPIOD_BASE + GPIO_IDR)
+    ldr r0, [r2]
+    tst r0, #0x0008
+    beq 8f                                  @ PD3 low: clear to send, the byte goes out by itself
+    ldr r2, =ble_cts_held
+    ldrb r0, [r2]
+    adds r0, r0, #1
+    strb r0, [r2]
+    cmp r0, #BLE_CTS_HELD_MAX
+    blo 9f
+    ldrh r0, [r1, #USART_CR3]
+    bic r0, r0, #USART_CR3_CTSE
+    strh r0, [r1, #USART_CR3]               @ CTS stuck: flow control off for this link
+    ldr r2, =ble_cts_off
+    ldrh r0, [r2]
+    movw r1, #0xFFFF
+    cmp r0, r1
+    it ne
+    addne r0, r0, #1                        @ saturating at 0xFFFF
+    strh r0, [r2]
+8:  ldr r2, =ble_cts_held
+    movs r0, #0
+    strb r0, [r2]
+9:  ldr r2, =ble_cts_edges
+    ldrh r0, [r2]
+    ldr r2, =ble_cts_last
+    strh r0, [r2]                           @ the handler's wrapping count as of this tick
+    bx lr
+ENDFUNC ble_cts_guard
     .ltorg
 
 @ -----------------------------------------------------------------------------
@@ -103,7 +354,7 @@ ENDFUNC ble_sysclk_is_hse
 @ Clobbers : r0-r3, flags
 @ Context  : main only
 @ RAM      : writes ble_tx_state, ble_start_pending, ble_frame_ready, ble_txq_head, ble_txq_tail, ble_tx_idx,
-@            ble_rx_idx, ble_rx_expect, ble_rx_ready
+@            ble_rx_idx, ble_rx_expect, ble_rx_ready, l2_blk_ready
 @ -----------------------------------------------------------------------------
 FUNC ble_link_reset
     mrs r3, primask                         @ the USART2 handler uses this state: mask it for the reset
@@ -226,8 +477,8 @@ ENDFUNC ble_tx_kick
 @            SR.UIF)
 @ Note     : A byte still finishing (CR1.TCIE), a gap running (TIM10 CR1.CEN) or a gap that ended and is not yet
 @            handled (TIM10 SR.UIF; one-pulse mode has already cleared CEN) leave TXEIE off: ble_tim10_isr sets it
-@            when the gap is over.  TIM10's clock is on whenever ble_usart_on = 1 (usart2_init_19200_pf15_high sets
-@            it up first), and ble_tx_kick calls this only then.
+@            when the gap is over.  TIM10's clock is on whenever ble_usart_on = 1 (usart2_init_pf15_high sets it
+@            up first), and ble_tx_kick calls this only then.
 @ -----------------------------------------------------------------------------
 FUNC ble_txeie_on_unless_gap
     mrs r3, primask                         @ read-modify-write of CR1 is shared with the USART2 handler
@@ -351,6 +602,9 @@ ENDFUNC ble_tx_queue_put
 @            to idle (otherwise nothing would ever restart the interrupt).
 @            Every path either writes one byte to USART2_DR (through fn_0800D170) or clears TXEIE, so the interrupt
 @            cannot repeat without making progress.
+@ BM-2z    : build switch BLE_BAUD_PROBE = 1: with ble_module_ours = 1 (our module firmware, ble/blewrite.s bb_probe)
+@            and ble_tx_pause = 0 the E1g gap is left out and TXEIE stays on: bytes back to back.  RAM: reads
+@            ble_module_ours, ble_tx_pause.
 @ -----------------------------------------------------------------------------
 FUNC ble_tx_pump
     push {r4, r5, lr}
@@ -483,6 +737,18 @@ FUNC ble_tx_pump
     mov r0, r4                              @ USART2
     bl fn_0800D170                          @ send r1 (bounded wait for TXE)
     cbz r0, 1f                              @ not sent: TXEIE stays on and the byte is tried again (as before E1g)
+.if BLE_BAUD_PROBE
+    @ BM-2z G3r: our module firmware takes bytes back to back: TXEIE stays on, the next byte follows at once.  A
+    @ drain (ble_tx_drain_lock) sets ble_tx_pause, so the gap path below runs again and TXE and TC are both set
+    @ inside the gap, where the drain looks for them.
+    ldr r0, =ble_module_ours
+    ldrb r0, [r0]
+    cbz r0, 2f                              @ not ours: the gap
+    ldr r0, =ble_tx_pause
+    ldrb r0, [r0]
+    cbz r0, 1f                              @ ours, no drain since SW = MSI: back to back
+2:
+.endif
     @ E1g: the next byte waits for the end of this one plus the gap.  TXE interrupt off, transmission-complete
     @ interrupt on; ble_usart2_isr starts the TIM10 gap at TC and ble_tim10_isr turns TXEIE on again.
     ldrh r0, [r4, #USART_CR1]
@@ -523,6 +789,25 @@ FUNC ble_usart2_isr
     ldr r4, =USART2_BASE
     ldrh r0, [r4, #USART_SR]
     ldrh r1, [r4, #USART_CR1]
+    @ BW-2: SR.CTS is set by the hardware when the CTS input (PD3, the module's RTS) toggled (RM0038 27.6.1 bit 9);
+    @ CTSIE is off, so it is only seen here, at the handler's next pass.  Count the pass and clear the flag: writing 0
+    @ clears an rc_w0 bit and writing 1 leaves it, so 0xFDFF clears CTS only (TC, RXNE, LBD stay as they are).
+    tst r0, #USART_SR_CTS
+    beq 2f
+    movw r2, #(0xFFFF & ~USART_SR_CTS)
+    strh r2, [r4, #USART_SR]
+    ldr r2, =ble_cts_edges
+    ldrh r3, [r2]
+    adds r3, r3, #1                         @ wrapping: ble_cts_guard compares it with its last reading
+    strh r3, [r2]
+    ldr r2, =ble_cts_seen
+    ldrh r3, [r2]
+    movw r12, #0xFFFF
+    cmp r3, r12
+    it ne
+    addne r3, r3, #1                        @ saturating at 0xFFFF
+    strh r3, [r2]
+2:
     @ E1g: TC on the entry values (r0 = SR, r1 = CR1).  TCIE and TXEIE are never on together (the pump sets TCIE with
     @ TXEIE off; the kick and ble_tim10_isr set TXEIE only with TCIE off), so at most one of the two branches runs and
     @ the gap never starts at a DR write.  TC itself stays set: TCIE off silences it, and the pump's SR read and DR
@@ -746,13 +1031,20 @@ ENDFUNC ble_tim10_isr
     .ltorg
 
 @ -----------------------------------------------------------------------------
-@ usart2_init_19200_pf15_high - power the BLE module and start USART2 at 19200 baud, 8N1
+@ usart2_init_pf15_high - power the BLE module and start USART2 at 19200 baud (115200 in the BM-1t build), 8N2
 @ Replaces : 0x0801C390 usart2_init_19200_pf15_high (v2.05)
 @ In       : -
 @ Out      : -
 @ Clobbers : r0-r3, r12, flags (AAPCS)
-@ Context  : main only (fn_0800C51A, BLE enable)
+@ Stack    : 32 bytes (lr and the 28-byte USART_Init structure), and what the called routines use
+@ RAM      : writes ble_cts_held, ble_usart_on (and the link state through ble_link_reset); build switch
+@            BLE_BAUD_PROBE = 1: reads ble_baud_fast (ble/blewrite.s)
+@ Context  : main only (fn_0800C51A, BLE enable; ble/bledump.s bd_run and ble/blewrite.s bw_run after the module's
+@            power cycle)
 @ Spec     : analysis/ble_packet.md 1; DESIGN.md 4.2 (PD5/PD6), 4.3 (PF15 before PD5/PD6 become AF7)
+@ BM-1t    : build switch BLE_BAUD_PROBE = 1 (design.md "BM-1t revised" C, D1): the baud given to USART_Init is 115200 and
+@            the TIM10 byte gap ARR is 100 when ble_baud_fast = 1, else 19200 and 597.  With the switch 0 the routine
+@            is the one before BM-1t (19200, ARR 597); only its name changed (it was usart2_init_19200_pf15_high).
 @ Deviation: IMP-59 (GitHub issue 30): 2 stop bits instead of v2.05's 1.  The TXE interrupt loads the next byte while
 @            one is shifted out, so the bytes left back to back; a meter's old BLE112 module took some of them 1 to 3
 @            bit times late (a report: 0x17 received as 0x8B, 0x81 as 0xC0, only bytes that follow another byte).
@@ -763,14 +1055,25 @@ ENDFUNC ble_tim10_isr
 @            number and mode in one policy-checked write); OF-10/OF-11 link state reset first; TXEIE cleared
 @            explicitly; ble_usart_on set last
 @ Note     : Order as v2.05: PF15 high (BLE module supply), GPIOD clock, PD5/PD6 AF7 with pull-up (PD6 is the RX line
-@            driven by the module, PD5 TX), USART2 clock, USART_Init (19200, 8N2 since IMP-59, TX and RX), USART enable, RXNE
+@            driven by the module, PD5 TX), USART2 clock, USART_Init (19200 or BM-1t 115200, 8N2 since IMP-59, TX and RX), USART enable, RXNE
 @            interrupt on, NVIC IRQ 38 on.  The baud rate divider is computed once from RCC_GetClocksFreq (PCLK1), as
 @            in v2.05 (NF-04: the rate is wrong while HSE is the system clock, so the link is idle then).
 @ -----------------------------------------------------------------------------
-FUNC usart2_init_19200_pf15_high
+FUNC usart2_init_pf15_high
     push {lr}                               @ 0801C390
     bl ble_link_reset                    @ OF-10/OF-11: clean transmit and receive state before anything is enabled
     sub sp, #0x1c                           @ 0801C392
+    @ BW-2: PD4 (the module's CTS on a modified board) low before the module gets its supply, so its CTS input never
+    @ floats (no pull-down resistor in the bodge); GPIOD clock first (the AHB enable below is then a repeat)
+    movs r1, #1
+    movs r0, #0x8
+    bl fn_0801FF80                          @ RCC_AHBPeriphClockCmd: GPIOD clock on
+    ldr.w r0, =GPIOD_BASE
+    ldr.w r1, =ble_desc_usart_rts_low
+    bl brd_gpio_init                        @ PD4 push-pull output, low
+    movs r0, #0
+    ldr r1, =ble_cts_held
+    strb r0, [r1]                           @ BW-2: the stall guard starts counting from 0 (ble_cts_guard)
     mov r0, #0x8000                         @ 0801C394
     ldr.w r1, =(GPIOF_BASE + GPIO_BSRRL)    @ 0801C398
     strh r0, [r1, #0x0]                     @ 0801C39C  [(GPIOF_BASE + GPIO_BSRRL)] = 32768 (0x8000)
@@ -783,16 +1086,23 @@ FUNC usart2_init_19200_pf15_high
     movs r1, #0x1                           @ 0801C3E4
     movs r0, #0x20000                       @ 0801C3E6
     bl fn_0801FFBC                          @ 0801C3EA  RCC_APB1PeriphClockCmd, r0 = peripheral mask, r1 = enable [r0=0x20000, r1=1]
-    mov r0, #0x4b00                         @ 0801C3EE
-    str r0, [sp, #0x8]                      @ 0801C3F2  local [sp+8] = 19200 (0x4B00)
+    mov r0, #0x4b00                         @ 0801C3EE  19200 (BLE_BAUD_SLOW)
+.if BLE_BAUD_PROBE
+    ldr r1, =ble_baud_fast
+    ldrb r1, [r1]
+    cbz r1, 1f                              @ BM-1t: 0 = the module runs at 19200
+    ldr r0, =BLE_BAUD_FAST                  @ 1 = the module's flash holds BAUD_E 11 / BAUD_M 216 (ble/blewrite.s)
+1:
+.endif
+    str r0, [sp, #0x8]                      @ 0801C3F2  local [sp+8] = baud (19200 = 0x4B00, or BM-1t 115200)
     movs r0, #0x0                           @ 0801C3F4
     strh r0, [sp, #0xc]                     @ 0801C3F6  local [sp+12] = 0
     mov r0, #0x2000                         @ 0801C3FA replaces v2.05 movs r0,#0x0: IMP-59, USART_StopBits_2
     strh r0, [sp, #0xe]                     @ 0801C3FC  local [sp+14] = StopBits 0x2000 (CR2.STOP = 10, 2 stop bits)
     movs r0, #0x0                           @ 0801C400
     strh r0, [sp, #0x10]                    @ 0801C402  local [sp+16] = 0
-    movs r0, #0x0                           @ 0801C406
-    strh r0, [sp, #0x14]                    @ 0801C408  local [sp+20] = 0
+    mov r0, #BLE_HWFLOW                     @ 0801C406 replaces v2.05 movs r0,#0x0: BW-2, CTSE | RTSE
+    strh r0, [sp, #0x14]                    @ 0801C408  local [sp+20] = hwflow (USART_Init writes it to CR3 bits 9:8)
     movs r0, #0xc                           @ 0801C40C
     strh r0, [sp, #0x12]                    @ 0801C40E  local [sp+18] = 12 (0xC)
     add r1, sp, #0x8                        @ 0801C412  r1 = address of local + 8
@@ -809,6 +1119,14 @@ FUNC usart2_init_19200_pf15_high
     movs r1, #0x1                           @ 0801C41C
     ldr.w r0, =USART2_BASE                  @ 0801C41E
     bl fn_0801CBDC                          @ 0801C422  USART_Cmd [r1=1]
+    @ BW-2: PD3 (CTS in) and PD4 (RTS out) become AF7 only now, with the USART enabled and RTSE set, so PD4 never
+    @ drives a level of the disabled USART (RM0038 does not state one); until here PD4 is the output held low above
+    ldr.w r0, =GPIOD_BASE
+    ldr.w r1, =ble_desc_usart_cts
+    bl brd_gpio_init                        @ PD3 AF7 with pull-down: an open pin reads "clear to send"
+    ldr.w r0, =GPIOD_BASE
+    ldr.w r1, =ble_desc_usart_rts
+    bl brd_gpio_init                        @ PD4 AF7 push-pull: low while the receiver can take a byte
     movs r2, #0x1                           @ 0801C426
     movw r1, #0x525                         @ 0801C428
     ldr.w r0, =USART2_BASE                  @ 0801C42C
@@ -829,6 +1147,13 @@ FUNC usart2_init_19200_pf15_high
     movs r0, #BLE_GAP_PSC
     strh r0, [r2, #TIM_PSC]
     movw r0, #BLE_GAP_ARR
+.if BLE_BAUD_PROBE
+    ldr r1, =ble_baud_fast
+    ldrb r1, [r1]
+    cbz r1, 2f                              @ BM-1t: 19200, ARR 597
+    movs r0, #BLE_GAP_ARR_FAST              @ 115200: ARR 100, 96.3 us
+2:
+.endif
     strh r0, [r2, #TIM_ARR]
     movs r0, #TIM_EGR_UG
     strh r0, [r2, #TIM_EGR]                 @ PSC loaded, CNT = 0
@@ -846,7 +1171,7 @@ FUNC usart2_init_19200_pf15_high
     strb r0, [r1]                        @ the link is up: the handlers may transmit and receive
     add sp, #0x1c                           @ 0801C43A
     pop {pc}                                @ 0801C43C
-ENDFUNC usart2_init_19200_pf15_high
+ENDFUNC usart2_init_pf15_high
     .ltorg
 
 @ -----------------------------------------------------------------------------
@@ -882,6 +1207,9 @@ FUNC usart2_deinit_pf15_low
     movs r1, #0x0                           @ 0801C96A
     ldr.w r0, =USART2_BASE                  @ 0801C96C
     bl fn_0801CBDC                          @ 0801C96E  USART_Cmd [r1=0]
+    ldr.w r0, =GPIOD_BASE
+    ldr.w r1, =ble_desc_usart_off
+    bl brd_gpio_init                        @ BW-2: PD3, PD4, PD5 analog: no pin drives the unpowered module
     movs r1, #0x0                           @ 0801C972
     movs r0, #0x20000                       @ 0801C974
     bl fn_0801FFBC                          @ 0801C978  RCC_APB1PeriphClockCmd, r0 = peripheral mask, r1 = enable [r0=0x20000, r1=0]
@@ -1304,3 +1632,18 @@ ENDFUNC fn_0800D170
 @ PD5, PD6: alternate function 7 (USART2), 40 MHz speed, push-pull, pull-up, ODR kept (v2.05 0x0801C3A6..0x0801C3E0)
 ble_desc_usart_pins:
     GPIO_DESC 0x0060, GPIO_MODE_AF, GPIO_SPEED_40M, GPIO_OT_PP, GPIO_PUPD_UP, 7, BRD_LEVEL_KEEP
+@ BW-2: PD3 USART2_CTS, AF7, pull-down (30..60 kOhm, datasheet): an open pin reads low; ble_cts_guard covers a module
+@ whose RTS pin stays high
+ble_desc_usart_cts:
+    GPIO_DESC 0x0008, GPIO_MODE_AF, GPIO_SPEED_40M, GPIO_OT_PP, GPIO_PUPD_DOWN, 7, BRD_LEVEL_KEEP
+@ BW-2: PD4 USART2_RTS, AF7, push-pull, no pull
+ble_desc_usart_rts:
+    GPIO_DESC 0x0010, GPIO_MODE_AF, GPIO_SPEED_40M, GPIO_OT_PP, GPIO_PUPD_NONE, 7, BRD_LEVEL_KEEP
+@ BW-2: PD4 push-pull output, low (ODR written before MODER, HW-04): the module's CTS held low until the USART drives it
+    .global ble_desc_usart_rts_low          @ also used by ble/bledump.s (BW-3)
+ble_desc_usart_rts_low:
+    GPIO_DESC 0x0010, GPIO_MODE_OUT, GPIO_SPEED_400K, GPIO_OT_PP, GPIO_PUPD_NONE, 0, BRD_LEVEL_LOW
+@ BW-2: PD3, PD4, PD5 analog after the link is stopped (PD6 is left as v2.05 leaves it)
+    .global ble_desc_usart_off              @ also used by ble/blewrite.s (BM-1t bb_probe)
+ble_desc_usart_off:
+    GPIO_DESC 0x0038, GPIO_MODE_AN, GPIO_SPEED_40M, GPIO_OT_PP, GPIO_PUPD_NONE, 0, BRD_LEVEL_KEEP

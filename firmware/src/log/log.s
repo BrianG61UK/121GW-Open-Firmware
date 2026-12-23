@@ -706,7 +706,8 @@ ENDFUNC log_shown
 @ Clobbers  : r0-r2, flags (v2.05 regeffects.txt; r4-r11 preserved)
 @ Context   : main only
 @ RAM       : reads bat_low 0x2000803B, hold_stage2 0x20008050, range_manual 0x20008042, log_interval 0x2000022C; writes the
-@             logging state (log_view_valid, log_count, log_total, log_blocks, log_row_no, log_row_no_start, log_file_seq,
+@             logging state (log_view_valid, log_count, log_total, log_blocks, log_pending (V1i-1, OF-79; v2.05 kept it),
+@             log_row_no, log_row_no_start, log_file_seq,
 @             log_new_file, log_write_request, log_limit_hit, log_closing, log_header_due, log_tick_count, log_second_flag,
 @             log_take_request, setup_item, range_manual, range_manual_saved, rel_active, minmax_state, hold_active)
 @ Spec      : v2.05 listing 0x080109EA..0x08010AF7; analysis/keys_setup.md (MEM long press)
@@ -784,6 +785,10 @@ FUNC log_start
     movs    r0, #0                          @ 08010A7C r0 = 0
     ldr.w   r1, =log_blocks                 @ 08010A7E r1 = &log_blocks
     str     r0, [r1]                        @ 08010A82 u32 [log_blocks] = r0
+    ldr.w   r1, =log_pending                @ V1i-1 step h (OF-79): v2.05 never cleared it here, so rows left pending by a
+    str     r0, [r1]                        @ run stopped after 40 failed sessions were written into the next run's file
+    @ V1i-1f (OF-79): log_prefix_dirty / log_prefix_cnt are kept here: the first session's new-file branch repairs the
+    @ last run's file from the copy when the flag is set (log_repair_prefix) and clears both there (files.s)
     @ a new file will be created; the first session must run, so log_write_request = log_new_file
     movs    r0, #1                          @ 08010A84 r0 = 1
     ldr.w   r1, =log_new_file               @ 08010A86 r1 = &log_new_file

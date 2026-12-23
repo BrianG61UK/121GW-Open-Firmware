@@ -96,7 +96,7 @@ def open_page(image, card):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')                          # Bluetooth on
+    T.ble_on(e)                          # Bluetooth on
     e.advance(1.0)
     T.check('Bluetooth on', T.rd(e, ADDR_BLE_ENABLE) == 1)
     T.check('status frames sent before the page', status_frames(e, 1.0) > 0)

@@ -515,6 +515,10 @@ operation and the page shown before again afterwards, and reads and changes the 
 and firmware travel packed (log files to about a seventh of their size, a firmware image to about two thirds); the
 meter checks the unpacked bytes exactly as before, and a damaged packed transfer stops with
 <span class="lcd">LdE10</span> and is sent again.</p>
+<p>With firmware 1.5.0 or newer Bluetooth is on every time the meter starts, and with the 121GW
+Companion 1.3.12 (iPhone app 1.3.5, Android app 1.2.6) a new bootloader is installed over Bluetooth while the meter
+runs: the meter writes it only into the bootloader slot not in use, and the bootloader takes it at the next start and
+keeps the old one if the new one does not start.</p>
 </div><div class="pics">
 <figure><img src="../img/ld_bt.png" alt=""><figcaption>Ready for the app.</figcaption></figure>
 <figure><img src="../img/ld_ok.png" alt=""><figcaption>Transfer done.</figcaption></figure>

@@ -12,6 +12,12 @@
 @ Every write is checked against these ranges at the moment it is made, and only while a session opened by
 @ blinst_open is active (blinst_open checks the bootloader area first).  Nothing else of program flash, the data
 @ EEPROM or the option bytes is ever addressed here.
+@ F-1.49 (owner 2026-12-23, the bootloader is updated over Bluetooth): a second session, opened by blinst_open_update
+@ only on a meter whose two-part bootloader is valid and held intact in one slot, allows
+@     slot A, slot B  0x08052000..0x0805DFFF   the new bootloader into the slot not holding the running one
+@     control area    0x0805E000..0x0805FEFF   its INSTALL record
+@ and never the starter or the firmware mark: the starter installs the new bootloader and puts the old one back from
+@ its slot when the new one does not write its OK record (bootloader/DESIGN.md 6.2).
 @
 @ Hardware (RM0038 rev 15): page erase = word 0 stored to the page start with ERASE and PROG set in FLASH_PECR, from
 @ any bank (the CPU stalls); fast word write = a word stored to an erased word with no mode bit set, from any bank;
@@ -47,7 +53,15 @@
     .equ BLI_PECR_PROG,     0x00000008
     .equ BLI_PECR_ERASE,    0x00000200
     .equ BLI_PECR_FPRG,     0x00000400
-    .equ BLI_ARMED,         0xB1            @ blinst_session while a session is open
+    .equ BLI_ARMED,         0xB1            @ blinst_session while a first-install session is open
+    .equ BLI_ARMED2A,       0xB2            @ blinst_session: bootloader-update session, slot A free (F-1.50)
+    .equ BLI_ARMED2B,       0xB3            @ blinst_session: bootloader-update session, slot B free (F-1.50)
+    .equ BLI_SLOT_B,        0x08058000      @ bootloader slot B (bootloader/src/bl.inc SLOT_B)
+    .equ BLI_SLOT_B_END,    0x0805E000
+    .equ BLI_MARK,          0x08005F00      @ bootloader mark (bootloader/src/bl.inc BL_MARK)
+    .equ BLI_HDR_MAGIC2,    0x32484C42      @ "BLH2" header / mark magic (bootloader/src/bl.inc HDR_MAGIC)
+    .equ BLI_BL_MAX2,       0x5B00          @ largest bootloader image (bootloader/src/bl.inc BL_MAX)
+    .equ BLI_IMG_BASE,      0x08000400      @ the running bootloader image (behind the starter)
     .equ BLI_KNOWN_2018,    0x47430633      @ CRC-32 of 0x08000000..0x080000FF + 0x08000400..0x08005FFF, EEVblog build
                                             @ of the 2018 read-out (SHA-256 2d80fb01..., bootloader/DESIGN.md 1)
     .equ BLI_KNOWN_2026,    0xC6533EFA      @ the same of the owner's meter (SHA-256 1f0aa301...)
@@ -63,7 +77,7 @@
     .balign 4
     .equ BLI_RAM_LEN,       96
 blinst_ram:     .space BLI_RAM_LEN          @ RAM copy of blinst_hp_code
-blinst_session: .space 1                    @ BLI_ARMED while a session is open
+blinst_session: .space 1                    @ BLI_ARMED / BLI_ARMED2A / BLI_ARMED2B while a session is open, else 0
 
     .section .text.nvm.blinst, "ax", %progbits
 
@@ -122,6 +136,102 @@ FUNC blinst_open
 ENDFUNC blinst_open
 
 @ -----------------------------------------------------------------------------
+@ blinst_hdr_img_ok - is a bootloader header (slot header or mark) valid, with its image intact?
+@ In       : r0 = header address, r1 = image address
+@ Out      : r0 = 0 when the magic is "BLH2", the length is 1..0x5B00, the CRC-32 of the header's first 16 bytes is
+@            its word 4 and the CRC-32 of the image (header length bytes) is its word 2; else 1
+@ Clobbers : r1-r3, r12, flags (r4, r5 saved)
+@ -----------------------------------------------------------------------------
+LFUNC blinst_hdr_img_ok
+    push {r4, r5, lr}
+    mov r4, r0
+    mov r5, r1
+    ldr r0, [r4, #0]
+    ldr r1, =BLI_HDR_MAGIC2
+    cmp r0, r1
+    bne 9f
+    ldr r0, [r4, #4]
+    subs r0, r0, #1
+    cmp r0, #BLI_BL_MAX2
+    bhs 9f
+    mov r0, #0xFFFFFFFF
+    mov r1, r4
+    movs r2, #16
+    bl blinst_crc32
+    mvns r0, r0
+    ldr r1, [r4, #16]
+    cmp r0, r1
+    bne 9f
+    mov r0, #0xFFFFFFFF
+    mov r1, r5
+    ldr r2, [r4, #4]
+    bl blinst_crc32
+    mvns r0, r0
+    ldr r1, [r4, #8]
+    cmp r0, r1
+    bne 9f
+    movs r0, #0
+    pop {r4, r5, pc}
+9:  movs r0, #1
+    pop {r4, r5, pc}
+ENDFUNC blinst_hdr_img_ok
+
+@ -----------------------------------------------------------------------------
+@ blinst_open_update - open a bootloader-update session on a meter with the two-part bootloader (F-1.49; owner
+@ 2026-12-23: the bootloader is updated over Bluetooth)
+@ Out      : r0 = 0 opened, r1 = the free slot (the one not holding the running bootloader); r0 = 1 refused
+@ Clobbers : r0-r3, r12, flags (r4 saved)
+@ Note     : opened only when (1) the bootloader mark at 0x08005F00 is valid and the running image at 0x08000400 has its
+@            CRC-32, and (2) one slot holds that same bootloader intact (header valid, image CRC-32 right, image CRC
+@            equal to the mark's).  That slot is what the starter puts back when the new bootloader never writes its
+@            OK record (TRIAL rollback to the other slot, bootloader/DESIGN.md 6.2); without it nothing is opened.
+@            The session allows the free slot and the control area only (blinst_ranges2a or blinst_ranges2b, F-1.50):
+@            the slot holding the running bootloader is refused by the write guard itself, not only by the caller.
+@ -----------------------------------------------------------------------------
+FUNC blinst_open_update
+    push {r4, lr}
+    ldr r0, =BLI_MARK
+    ldr r1, =BLI_IMG_BASE
+    bl blinst_hdr_img_ok
+    cmp r0, #0
+    bne 9f                                  @ no valid running two-part bootloader
+    ldr r0, =BLI_SLOT_A
+    add r1, r0, #0x100
+    bl blinst_hdr_img_ok
+    cmp r0, #0
+    bne 2f
+    ldr r0, =BLI_SLOT_A
+    ldr r1, [r0, #8]
+    ldr r2, =BLI_MARK
+    ldr r2, [r2, #8]
+    cmp r1, r2
+    bne 2f
+    ldr r4, =BLI_SLOT_B                     @ slot A holds the running bootloader: B is free
+    movs r0, #BLI_ARMED2B
+    b 8f
+2:  ldr r0, =BLI_SLOT_B
+    add r1, r0, #0x100
+    bl blinst_hdr_img_ok
+    cmp r0, #0
+    bne 9f
+    ldr r0, =BLI_SLOT_B
+    ldr r1, [r0, #8]
+    ldr r2, =BLI_MARK
+    ldr r2, [r2, #8]
+    cmp r1, r2
+    bne 9f                                  @ neither slot holds the running bootloader: no rollback target
+    ldr r4, =BLI_SLOT_A                     @ slot B holds it: A is free
+    movs r0, #BLI_ARMED2A
+8:  ldr r1, =blinst_session
+    strb r0, [r1]
+    movs r0, #0
+    mov r1, r4
+    pop {r4, pc}
+9:  movs r0, #1
+    pop {r4, pc}
+ENDFUNC blinst_open_update
+
+@ -----------------------------------------------------------------------------
 @ blinst_close - end the write session
 @ Clobbers : r0, r1
 @ -----------------------------------------------------------------------------
@@ -141,12 +251,19 @@ ENDFUNC blinst_close
 LFUNC blinst_allowed
     ldr r2, =blinst_session
     ldrb r2, [r2]
-    cmp r2, #BLI_ARMED
-    bne 9f
-    cmp r1, r0
-    bls 8f                                  @ empty or wrapped range
-    ldr r12, =blinst_ranges
+    ldr r12, =blinst_ranges                 @ first install: 4 ranges
     movs r3, #4
+    cmp r2, #BLI_ARMED
+    beq 0f
+    movs r3, #2                             @ bootloader update: 2 ranges, the free slot and the control area
+    ldr r12, =blinst_ranges2a               @ slot A free (slot B holds the running bootloader)
+    cmp r2, #BLI_ARMED2A
+    beq 0f
+    ldr r12, =blinst_ranges2b               @ slot B free (slot A holds it)
+    cmp r2, #BLI_ARMED2B
+    bne 9f
+0:  cmp r1, r0
+    bls 8f                                  @ empty or wrapped range
 1:  ldr r2, [r12], #4                       @ range start
     cmp r0, r2
     ldr r2, [r12], #4                       @ range end
@@ -420,6 +537,14 @@ blinst_ranges:
     .word BLI_CTL,     BLI_CTL_END
     .word BLI_FWMARK,  BLI_FWMARK_END
     .word BLI_STARTER, BLI_STARTER_END
+@ bootloader-update session (blinst_open_update): the free slot and the control area only, never the slot holding
+@ the running bootloader, the starter or the firmware mark
+blinst_ranges2a:
+    .word BLI_SLOT_A,  BLI_SLOT_END
+    .word BLI_CTL,     BLI_CTL_END
+blinst_ranges2b:
+    .word BLI_SLOT_B,  BLI_SLOT_B_END
+    .word BLI_CTL,     BLI_CTL_END
 
     .section .text.nvm.blinst, "ax", %progbits
     .ltorg

@@ -710,6 +710,12 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   66.8 s instead of 100.1 s (487 packets instead of 764).
 - Test: emulator `test_packed.py` (Z1..Z5: the meter's packed bytes equal those of the reference model
   `emulator/tools/zdyn.py` in every window), bootloader `test_bootloader.py` B10..B12, companion tests; HARDWARE_TEST 51.
+- Fault found 2026-12-18 (ZF-1, reading BLE112.BIN over Bluetooth): F-1.32 .. F-1.46 built the fixed code from 286
+  literal / length lengths instead of the 288 of RFC 1951 3.2.6, so in a fixed block literals 144..147 gave an invalid
+  stream and 148..255 decoded as the literal minus 4.  The companion's CRC-32 check refused every such window, so no
+  wrong file was written; the download stopped instead.  The fixed code is now built from 288 lengths (src/sys/zdef.s
+  zd_fixlen288; test_packed.py Z5 HIGH1 / HIGH2), and the companion reads a window plain when its packed form fails
+  the CRC-32 three times (card.py PackedMismatch), so meters with the old firmware download such files too.
 
 ### 2.38 Continuity with a threshold and hysteresis of your own (implemented, IMP-64, F-1.33)
 - Request (owner, 2026-11-09): a continuity option that picks the threshold, beeps on a short or on an open, with about
@@ -986,6 +992,173 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
 - Meter test (2026-12-15, F-1.45 / B-1.18, 128 GB card): 10 downloads of EEVBlog.bin, all 10 equal to the card's
   file (731 - 746 s); STATUS 56 (read stalls) and STATUS 116 both 0 after each, STATUS 2 = 0.  Before: F-1.44 1 stall
   in 6 downloads, F-1.43 4 stalls in 3.
+
+### 2.49 BLE112 bodge: hardware flow control and module flash read-out (implemented, BW-2 / BW-3 / BW-6 / BW-9; run on the owner's meter 2026-12-17 / 2026-12-18)
+- Hardware (owner 2026-12-15, `reports/ble112_bodge_wiring.png`): five wires and one cut on meters with the Bluegiga
+  BLE112-A module (chip antenna; BLE112 data sheet v1.48: one pinout for the -A, -E and -N modules, RF pin 31 not
+  connected on -A), no resistors; wires stay off the antenna's copper clearance area (data sheet 5.3): module RTS -> PD3 (pin 117, USART2_CTS AF7), module CTS -> PD4 (pin 118, USART2_RTS AF7),
+  module RESET -> PE14, debug clock DC (P2_2) -> PF12 (pin 50), debug data DD (P2_1) -> PA0 (pin 34).  The public dump
+  of the module's firmware has its UART at 19200 baud with flow control on, so the module drives RTS and honours CTS.
+- `ble/usart.s` (BW-2): USART2 with CR3 CTSE and RTSE.  PD4 is a push-pull output driving 0 before the module supply
+  PF15 rises, then AF7; PD3 AF7 with pull-down, so on an unmodified meter (PD3 open) CTS reads "clear" and nothing
+  changes.  `ble_cts_guard` (TIM2, every 500 ms): a byte held by CTS for three ticks in a row with no CTS toggle in
+  between turns CTSE off for the rest of that link (STATUS 119 counts it); a module that pauses and resumes keeps
+  flow control.  Before every system clock switch (`sys/clock.s`) the transmitter is drained: a byte still held is
+  sent with CTSE off for that byte (STATUS 118); the pump starts a byte only while RCC_CFGR SW and SWS both name MSI,
+  so no byte leaves the line at a clock it was not timed for.  STATUS 117 counts CTS toggles.  Bluetooth off: PD3, PD4, PD5 analog.
+- `ble/bledump.s` + `brd/ccdbg.s` (BW-3): key code 0xB3 reads the module's whole flash to `0:BLE112.BIN` over the
+  CC2540 debug interface (TI SWRU191D chapter 3): GET_CHIP_ID first (CHIP_ERASE is disabled from then on until a
+  reset), READ_STATUS (a locked chip is left alone), CHIPINFO0 for the size, bank 0 from the common area 0x0000-0x7FFF,
+  every further bank through FMAP at 0x8000, byte by byte with MOVC.
+  Only commands 0x68, 0x34 and DEBUG_INSTR are ever sent; erase, write and config command bytes are rejected at
+  assembly time.  Result in STATUS 120: 1 done, 2 not a CC2540, 3 locked, 4 card error, 5 no answer (unmodified
+  meter), 6 refused (page Ld active or Bluetooth off), 7 size; STATUS 121 chip ID, 122 CHIPINFO0.  The module is then
+  power-cycled and the link comes up again.  DD hand-over: the DD pin turns to input four instructions after the DC
+  falling edge where the chip takes DD, with interrupts masked (bounded to 16 core cycles by the emulator test).
+- Role map (BW-9, owner 2026-12-17: "switch the lines around on the fly"): key codes 0xB6..0xBB run the same read-out
+  with map 0..5, which puts RESET, DC and DD on PE14 / PF12 / PA0 in every order (0xB3 = 0xB6 = map 0: RESET PE14,
+  DC PF12, DD PA0; 0xB7 PE14 / PA0 / PF12; 0xB8 PF12 / PE14 / PA0; 0xB9 PF12 / PA0 / PE14; 0xBA PA0 / PE14 / PF12;
+  0xBB PA0 / PF12 / PE14).  Each run writes the output type and speed of all three pins (the DD pin push-pull at 40
+  MHz; before BW-9 PA0 kept its reset speed, the 400 kHz class).  STATUS 123: pin levels, nibble k = bit 0 PE14,
+  bit 1 PF12, bit 2 PA0, bit 3 taken: 0 after the RESET release that follows the two DC pulses, 1 DD at the first
+  ready check of GET_CHIP_ID, 2 at the end with RESET low and DC / DD pulled down, 3 with all three pulled down (the
+  module running).  A pin on R60 (1k) reads 1 pulled down, an open wire 0.  STATUS 124: the map of the last run.
+- Bootloader (BW-6): `bl_reset` drives PD4 low before its early PF15 high (B-1.16), `bl_ble_on` again before the link.
+- Calibration, serial and options: not touched (new RAM in `.bss_port`; the read-out writes only the card file).
+- Emulator: USART CTS / RTS model (`emu/periph/usart.py`), safety rule for the DD hand-over (`emu/safety.py`);
+  `test_flow.py` F1..F14 (CC2540 debug model of 128 KB and 32 KB, file equal to its flash; CTS pausing often keeps
+  flow control; the model wired as role maps 1 and 3 read with keys 0xB7 and 0xB9), `test_bootloader.py` B10 PD4 check.
+- The wait between the last command bit and a valid DD ready level (tdir_change) has no value in the CC2540
+  datasheet's AC table; the firmware samples 15 instructions after the edge, and the read-out on the owner's meter
+  (2026-12-18, proven.md) ran with it.  Flow control ran on the owner's meter 2026-12-17 (proven.md).
+
+### 2.50 BLE112 at 115200 baud on the bodged meter (BM-1t run on the owner's meter, proven.md 2026-12-18; BM-1n page 62 write built, not run on the meter; build switch only)
+- Owner decision 2026-12-18 ("Build switch, my meter"): `BLE_BAUD_PROBE` in `src/inc/config.inc`, default 0.  The
+  release build (0) is the link of 2.49: 19200, the module is not touched at power-on and there is no write command.
+  The owner's meter runs the image built with `make BLE_BAUD_PROBE=1` (the Makefile's switch mechanism; the objects go
+  to `build/obj/BLE_BAUD_PROBE=1`, the image to `build/EEVBlog.bin` as for every build).  Design: `design.md` "BM-1t
+  design", "Critique (BM-1t)", "BM-1t revised".
+- Baud probe (D1, `ble/blewrite.s` bb_probe, called once by `sys/main.s` after `lcd_init`): over the debug interface
+  with role map 0 the module's two UART set-up records 0x1FF07..0x1FF09 and 0x1FF31..0x1FF33 (U1UCR, BAUD_E,
+  BAUD_M each) are read; BAUD_E / BAUD_M 0B D8 in both records selects 115200, 09 3B in both 19200, any other pair,
+  two different pairs or any failure 19200.  RESET stays low from the read to the module's
+  power-off, no level steps.  The answer stays in RAM (`ble_baud_fast`); a wake from auto power-off does not read again.
+  `ble/usart.s` usart2_init_pf15_high (renamed from usart2_init_19200_pf15_high, callers `ble/commands.s`
+  fn_0800C51A and `ble/bledump.s` bd_run) then gives USART_Init 115200 (BRR 0x24 on MSI) and the byte gap ARR 100
+  (96.3 us) instead of 19200 and 597.
+- Write (key code 0xB4, F4 42 34 42 34, `ble/blewrite.s` bw_run): every page among 62 (0x1F000..0x1F7FF, GATT data
+  and script) and 63 (0x1F800..0x1FFFF, hardware / device data) of the module's flash that differs from `0:BLEW.BIN`,
+  page 62 first (BM-1n, design.md "BM-1n design"; before it page 63 only).  Refused unless the card mounts (f_mount
+  result 0), `0:BLE112.BIN` (the 0xB3 read-out of this module)
+  is on the card with 131072 bytes, the file is 131072 bytes, the chip says 128 KB, the file's 0x1FFF0..0x1FFFF are all
+  0xFF, the file's 0x1FFC0..0x1FFFF equal those of `0:BLE112.BIN`, `0:BLE112.BIN` equals the file over
+  0x00000..0x18FFF (card file against card file; with the module compare below this ties `0:BLE112.BIN` to the chip on
+  the bench; page 62 is left out because the file may change it, pages 50..61 as in the module compare), the battery passes the bootloader-install rule
+  (low-battery flag clear, at least 4.80 V), the file equals the module below page 62 (pages 50..61, the stack's data
+  store, not compared), any difference in page 62 is taken (no tail rule there), each module byte m in
+  0x1FFC0..0x1FFFF equals the file byte f or is a state on the way to it ((m AND f) = f: flash writes only clear bits,
+  an erased byte is 0xFF, SWRU191F 6.2), and page 62 or 63 differs (result 13 when neither does).  So a key or address
+  that is not this module's is never written, and after a failed erase or write (results 19..25 or 28, or power lost)
+  the same file written again repairs pages 62 and 63.  Then WR_CONFIG 0x22, two DMA descriptors in the CC2540 RAM
+  (read back), the first page to write of the file into the CC2540 RAM by 8 BURST_WRITE commands of 256 bytes, that
+  RAM read back against the file, 20 new battery readings (the whole history of `pwr/battery.s` adc_ch5_process) and
+  the battery rule again before the first erase; the marker file `0:BLEW.RUN` created on the card and found there by
+  f_stat (else result 4, nothing erased); per page FADDRH = page << 1 (0x7C for 62, 0x7E for 63), FADDRL 0,
+  page erase (first FCTL poll after 25 ms), DMA write (first poll after 15 ms), ABORT 0, DMA channel 1 done; when both
+  pages differ, page 63 is loaded into the CC2540 RAM and read back the same way in a card session after page 62's
+  write, its last 64 bytes in the CC2540 RAM must equal 0x1FFC0..0x1FFFF of `0:BLE112.BIN` with the last 16 all 0xFF,
+  and 20 new battery readings and the rule come again before its erase (any of these failing: result 28, page 63 not
+  erased); then the whole flash read back against the file; on result 1 (or 13, the module already equal to the file)
+  `0:BLEW.RUN` is deleted; the baud probe state from the records read back (when page 63's erase was not sent, from
+  the records read by the compare before the write), 19200 after a failure once page 63's erase was sent; power
+  cycle, link up.  Power-on repeat (this build only, `ble/blewrite.s` bw_boot, called by `sys/main.s` after the baud
+  probe): when `0:BLEW.RUN` is on the card, 20 battery readings, then the same write with the same file, without the
+  link (Bluetooth is not on yet) and with the module left off at the end; so a write stopped by a power loss or a
+  fault is repeated at the next power-on until it reads back equal.  No card, no FAT volume or no marker: one card
+  session and the power-on goes on.  The release build has neither the write nor the marker.  The commands that start the erase and the write and every FCTL poll wait
+  up to 3072 ready checks for DD (`brd/ccdbg.s` brd_cc_cmd r1 bits 31:8; at least 55.2 ms on MSI by the instruction
+  count in the `ble/blewrite.s` header), the other commands up to 64.  Interrupts are masked while each burst's 258
+  bytes are clocked out (8 bursts, card clock 32 MHz): at least 0.959 ms per burst, 30702 cycles from the instruction
+  count of `brd/ccdbg.s` cc_out at one cycle per instruction (worked out in the `ble/blewrite.s` header); no
+  measurement on the meter.  The first erase poll comes at least 28.3 ms and the first write poll at least 17.0 ms
+  after the command (bw_delay_ms at the fastest MSI, 4445962 Hz).  The 20 new battery readings refuse with 14 when
+  any of their ADC end-of-conversion waits timed out (`brd/adc.s` brd_adc_eoc_late).  Command bytes are constants checked at assembly time: CHIP_ERASE never,
+  WR_CONFIG only as 0x1D 0x22, BURST_WRITE only as 0x81 0x00.  The design names one BURST_WRITE of 2048 bytes (0x80
+  0x00) from a 2048-byte meter buffer; `.bss_port` had 0x674 bytes left in the linker map of 2026-12-18 02:46
+  (`__bss_port_end` 0x2000B98C, limit 0x2000C000), so the page goes in 256-byte bursts into the same single-mode DMA
+  channel of 2048 transfers (SWRU191F 8.2.7).
+- STATUS (this build only): 125 low byte the write result, high byte: bit 6 page 62 differs, bit 7 page 63 differs
+  (set once the whole-flash compare passed), bits 5:0 the 2 KB page of the difference that stopped it (11, 12, 18,
+  24, 27), else the page last worked on (1, 5 from the erase / write step, 19..23, 25, 26, 28), else 0; so 0x7E01 =
+  page 62 written, 0xBF01 = page 63 written, 0xFF01 = both;
+  126 low byte the probe result, high byte the module's byte at 0x1FF07; 127 the bytes 0x1FF08 << 8 | 0x1FF09.  Write
+  results: 1 written and read back equal, 2 not a CC2540, 3 locked, 4 card, 5 no answer, 6 refused, 7 size, 8
+  oscillator, 9 file size, 10 file lock bytes, 11 a module byte in 0x1FFC0.. has a 0 bit where the file has a 1, 12
+  below page 62 differs, 13 nothing to write, 14 battery (before the compare or after the new readings), 15 clock,
+  16 descriptors, 17 DMA channel 0, 18 CC2540 RAM, 26 controller busy, 27 `0:BLE112.BIN` missing (other open errors:
+  4), not 131072 bytes, its 0x1FFC0..0x1FFFF not the file's, or not equal to the file over 0x00000..0x18FFF (high
+  byte the 2 KB page of the difference) (all these: the module untouched); 19 erase, 20 erase aborted, 21 write, 22
+  write aborted, 23 DMA channel 1, 24 read-back differs, 25 read-back not finished, 28 page 62 written and page 63's
+  RAM load or its pre-erase FCTL step failed, page 63 not erased (an erase was sent: write the same file or the backup
+  again).  Probe results: 1 115200 (both records), 4 19200 (both records), 6 other bytes or the
+  records differ, 2 / 3 / 5 / 7 / 8 as above, 9 after a failed write.
+- The image for the meter test: `bm1t/a1_115200.bin` of the session scratchpad (the module's backup with 0x1FF08,
+  0x1FF09, 0x1FF32, 0x1FF33 changed to 0B D8), copied to the card as `BLEW.BIN`.  BM-1n: `bm1t/a2_115200_notify.bin`
+  (a1 with the data characteristic's properties byte at 0x1F708 0x28 -> 0x38, write + notify + indicate; design.md
+  "BM-1n design").  Way back: the backup `BLE112.BIN` (key 0xB3) copied as `BLEW.BIN`, key 0xB4 again.
+- RAM: `.bss_port.blewrite` (bw_buf 256 bytes, bw_ref 64 bytes and 31 bytes of state, `ble_baud_fast` among them;
+  `.bss_port.adc` 4 bytes brd_adc_eoc_late in both builds; `__bss_port_end` 0x2000BD00 with the switch 1, 0x2000BBA0
+  with 0, limit 0x2000C000, linker maps of the BM-1n builds 2026-12-18; BM-1n adds no RAM);
+  calibration, serial and options stay in the v2.05 RAM below 0x200080FC, which does not move; no EEPROM access.
+- Open: CC2540 receive tolerance at 115200 (not published, design.md "BM-1t revised" F); the module's own check over its
+  script and hardware block (design.md "BM-1t design" F).  Meter test: HARDWARE_TEST.md 53.
+
+### 2.51 SD card log: every flush read back and repaired (implemented, V1i-1 / V1i-1e / V1i-1f, OF-79; V1i-1 / V1i-1e / V1i-1f emulator tested; power loss out of scope, the owner's decision 2026-12-18)
+- What changes for the user: a log row the card stores wrong no longer stays in the file unnoticed.  In v2.05 the
+  read back of a flush returned "equal" for every differing byte, wrote the earlier bytes of the file's last sector
+  back from one unchecked read, never read the closing MIN / MAX rows back, and after a failed read back lost the
+  rows and took back 60 row numbers and a block whatever was written (ORIGINAL_FIRMWARE_ISSUES.md OF-79 1-6).
+- Read back (`log/files.s` log_verify_file, log_verify_rounds, log_rewrite_flush): a differing byte now ends the read
+  back with 8 at once; the whole flush (`log_buf`) is then written again at its start and read back, up to 2 rounds.
+  When every round fails, the end of the good data and the counters `log_pending`, `log_row_no`, `log_blocks` saved
+  before the write (log_save_flush_state) are restored, so the next attempt writes the same rows with the same numbers
+  at the same place.
+- First sector (log_read_prefix, log_write_prefix, log_open_and_seek): the p = `log_file_size` AND 0x1FF bytes of the
+  file's last sector before the end are read twice, each with its own open, seek and close, and compared; a difference
+  or a FatFs error skips the write (code 5, the rows stay pending).  The write then starts at the sector boundary and
+  writes those bytes first, through the same routine as every row, so the read back covers them too.
+- After a rollback (V1i-1e): the two equal reads are kept in RAM (`log_prefix_good`, with its sector and length).  A
+  rollback on that same end of data sets `log_prefix_dirty`; the next attempt then makes no card read and writes the
+  saved copy, because the failed rounds had rewritten those bytes unchecked.  A flush that reads back equal clears the
+  flag.
+- Closing MIN / MAX rows: each of the 20 closing tries takes the same read twice, write and read back; a failed try is
+  one of the 20.
+- Logging start clears `log_pending` (rows left by a run that stopped after 40 failed sessions no longer go into the
+  next run's file).  The copy and its flag are kept until the next new file is chosen (V1i-1f, below).
+- Repair of the old file (V1i-1f, log_repair_prefix): the cases V1i-1e left open are fixed.  When the run moves to a new
+  file (after 20 failed sessions, or the first session after logging start) while `log_prefix_dirty` is set, the
+  session first writes the saved copy back into the old file at its sector boundary and reads it back (up to 2 rewrite
+  rounds); then the copy and the flag end, so they never reach the new file.  When the closing loop gives up after 20
+  tries with the flag set, the file is closed and the same repair runs; if it fails the flag stays and the first
+  session of the next run repairs again.  The copy is written only on the same card: the rollback that sets the flag
+  saves the card's volume serial number from its boot sector (`log_prefix_vsn`; exFAT offset 100, FAT32 67, FAT12 /
+  FAT16 39), and the repair writes only when the mounted card has that serial, the file of that name exists and is at
+  least as long as the copy's end.  Otherwise, or when the repair does not read back equal, nothing more is tried and
+  the display shows SdE09 (`log_error_code` 9, a code v2.05 never used); a short key clears it as every SdE code.
+- The byte copy counter of the write routine (log_write_bytes) is 16 bits (v2.05: 8 bits, endless for a count above
+  255; the prefix is up to 511 bytes).
+- RAM: `.bss_port.ylog`, 0x219 bytes at 0x2000A298 in build/121gw.map before V1i-1f; V1i-1f adds the u32
+  `log_prefix_vsn` (0x21D bytes by the source; the map is read again after the next build).  Calibration, serial and
+  options stay in the v2.05 RAM below 0x200080FC.  No path of the change writes the EEPROM (OF-79).
+- Emulator: `test_log_verify.py` C1..C13 (read and write faults by LBA in `emu/sdcard.py`), all pass 2026-12-18.
+  V1i-1f: C10 rewritten (repair of a valid copy at logging start), C14 / C14b (repair after phase 1, good / failing),
+  C15 / C15b (repair at the closing give-up, good / failing then repaired by the next run), C16 (file shorter than the
+  copy's end), C17 (another volume serial), C6 / C8 updated; every case passes 2026-12-18 (release build, C1..C17 in
+  six groups, each "RESULT ALL PASS").
+- Out of scope, the owner's decision 2026-12-18: a power loss while the flag is set loses the RAM copy, so bytes
+  [s, s + p) of the old file can stay as the card stored them; the proposed sidecar file is not made.  Nothing
+  truncates the file: after a rollback or 20 failed closing tries its directory size can include unchecked bytes past
+  the good data, which the next session writes over.  The attempt that rolled back returned 8.
 
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|

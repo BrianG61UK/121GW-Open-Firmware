@@ -79,6 +79,10 @@ SCRIPTS = {
     'test_link2.py': CAREFUL,
     # the idle gap after each byte to the Bluetooth module (E1g, F-1.46): TIM10 one-shot, TXE / TC interrupts
     'test_ble_gap.py': VERSION + BT + ['emulator/scripts/test_ble_gap.py'],
+    # BLE112 bodge (BW-2, BW-3): USART2 RTS / CTS, the CTS stall guard, the drain before a clock switch, the CC2540
+    # flash read-out over the debug interface (key code 0xB3), the DD hand-over rule of the safety model
+    'test_flow.py': CAREFUL + ['emulator/scripts/test_flow.py', 'emulator/emu/periph/usart.py', 'emulator/emu/safety.py',
+                               'firmware/src/brd/', 'firmware/src/sys/clock.s', 'firmware/src/sys/isr_tim2.s'],
     # card read stalls, their recovery and diagnosis (F-1.39 .. F-1.45): STATUS 56 .. 116, the supply watch (brd/)
     'test_sd_read_stall.py': CARD + ['firmware/src/ble/bft.s', 'firmware/src/brd/', 'emulator/scripts/test_sd_read_stall.py'],
     'test_packed.py': FILES + ['emulator/tools/zdyn.py', 'firmware/src/sys/zdef.s', 'firmware/src/sys/zinf.s'],

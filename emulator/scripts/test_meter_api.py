@@ -100,7 +100,7 @@ def run_tests(image):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')                          # Bluetooth on
+    T.ble_on(e)                          # Bluetooth on
     e.advance(1.0)
     link = U.Link(e)
     api = Api(link)

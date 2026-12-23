@@ -101,6 +101,22 @@ def long_press(e, key):
     return press(e, key, hold=1.0, gap=0.3)
 
 
+BLE_ON = 0x2000802B                             # key_ble_on (ble/blcmd.s blcmd_ble_on): 1 = Bluetooth on
+
+
+def ble_on(e):
+    """Bluetooth on: a long PEAK only while it is off (from F-1.48 the firmware switches it on at every start,
+    config.inc BLE_AT_POWERUP, and a long PEAK would switch it off again)."""
+    if rd(e, BLE_ON) == 0:
+        long_press(e, 'PEAK')
+
+
+def ble_off(e):
+    """Bluetooth off: a long PEAK only while it is on."""
+    if rd(e, BLE_ON) == 1:
+        long_press(e, 'PEAK')
+
+
 def lit(e):
     return bool(e.snapshot()['backlight'])      # PE8 (None while the meter is unpowered)
 

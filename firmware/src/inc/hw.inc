@@ -356,6 +356,9 @@
     .equ USART_SR_RXNE,       0x0020
     .equ USART_SR_TC,         0x0040
     .equ USART_SR_TXE,        0x0080
+    .equ USART_SR_CTS,        0x0200          @ CTS input toggled while CTSE = 1, rc_w0 (27.6.1 bit 9)
+    .equ USART_CR3_CTSE,      0x0200          @ CTS flow control (27.6.6 bit 9)
+    .equ USART_CR3_RTSE,      0x0100          @ RTS flow control (27.6.6 bit 8)
     .equ USART_CR1_RE,        0x0004
     .equ USART_CR1_TE,        0x0008
     .equ USART_CR1_RXNEIE,    0x0020

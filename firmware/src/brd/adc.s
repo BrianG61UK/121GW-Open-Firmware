@@ -17,6 +17,14 @@
     .include "ram_v205.inc"
     .include "config.inc"
 
+    .section .bss_port.adc, "aw", %nobits
+    .balign 4
+@ brd_adc_eoc_late: count of conversions of adc_select_channel_4_or_5 whose EOC wait reached SYS_WAIT_POLLS (u32,
+@ wraps); written by adc_select_channel_4_or_5, cleared and read by ble/blewrite.s bw_bat_fresh (build switch
+@ BLE_BAUD_PROBE); the main loop does not read it
+    .global brd_adc_eoc_late
+brd_adc_eoc_late:   .space 4
+
     .section .rodata.brd.adc, "a", %progbits
     .balign 4
 @ ADC_Init structure of FUN_08013DD4 (stack at 0x08013DDE..0x08013DF8): resolution 0 (12 bit), scan 0,
@@ -128,6 +136,7 @@ ENDFUNC brd_adc_wait
 @ In       : r0 = 1 battery (channel 5), any other value thermistor (channel 4)
 @ Out      : r0 = 12-bit conversion result (ADC_DR, low halfword)
 @ Clobbers : r1-r3, r12, flags
+@ RAM      : brd_adc_eoc_late + 1 when the EOC wait reached its bound (the result is then whatever ADC_DR holds)
 @ Context  : main
 @ Deviation: OF-13 (no SMPR3 write here, see fn_08013DD4); bounded waits
 @ -----------------------------------------------------------------------------
@@ -153,7 +162,12 @@ FUNC adc_select_channel_4_or_5
     mov r0, r5
     bl fn_080202EA                          @ start conversion (0x08013802)
     bl brd_adc_wait_eoc                     @ 0x08013806
-    mov r0, r5
+    cbnz r0, 1f                             @ EOC seen
+    ldr r1, =brd_adc_eoc_late               @ bound reached: count it (read by ble/blewrite.s bw_bat_fresh only)
+    ldr r2, [r1]
+    adds r2, r2, #1
+    str r2, [r1]
+1:  mov r0, r5
     bl fn_080202F4                          @ result (0x08013818)
     pop {r4, r5, r6, pc}
 ENDFUNC adc_select_channel_4_or_5

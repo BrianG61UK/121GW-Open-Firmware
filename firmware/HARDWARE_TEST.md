@@ -251,6 +251,39 @@ These checks confirm on hardware what the emulator cannot.
    and HY 2.0 ohm; change th to 250 there and the page shows `th250`.  Dump the EEPROM again: only 0x014, 0x02D, 0x02E
    and 0x02F differ from the first dump.
 
+53. BLE112 at 115200 and the notify data characteristic (BM-1t, BM-1n, FEATURES.md 2.50; only the owner's meter with
+   the debug bodge; image built with `make BLE_BAUD_PROBE=1`).  Steps of design.md "BM-1t design" E, then g for
+   design.md "BM-1n design".  STATUS 125 high byte: bit 6 page 62 differed, bit 7 page 63 differed, bits 5:0 the page
+   of a stop or the page last worked on (0x7E01 page 62 written, 0xBF01 page 63, 0xFF01 both):
+   a. Install the image.  Page Ld STATUS 126 / 127: 0x4204 / 0x093B (the probe read 09 3B: 19200).  Key code 0xB3
+      (F4 42 33 42 33): `0:BLE112.BIN` equal to the backup on the PC (compare with a card reader).
+   b. Baseline at 19200: key code 0x93 (counters on), one firmware upload over Bluetooth (page `Ld-bt`), its time;
+      STATUS 40 .. 47, 117 .. 119, 55 (USART2_BRR), 49 .. 54; one card download of a known file and its time (compare
+      FEATURES.md 2.11 item 6).
+   c. Copy `bm1t/a1_115200.bin` of the session scratchpad to the card as `BLEW.BIN`; `BLE112.BIN` of step a stays on
+      the card (the write compares 0x1FFC0..0x1FFFF and 0x00000..0x18FFF of both files; result 27 when it is missing or
+      different, the high byte of 125 then the 2 KB page of a difference below page 50).  Key
+      code 0xB4 (F4 42 34 42 34); the link drops and comes back.  STATUS 125 = 0xBF01 (page 63 written, read back
+      equal); 126 = 0x4201, 127 = 0x0BD8; the card holds no `BLEW.RUN` afterwards (card reader).  Any other value of
+      125: note it; 19 .. 25 or 28 in its low byte mean an erase was sent and `BLEW.RUN` stays on the card: switch the
+      meter off and on (battery out and in) with the same `BLEW.BIN` on the card; the write runs again by itself after
+      the baud probe, before the power-on window, which opens only after it ends (the tail rule
+      lets it through and the write repairs pages 62 and 63); then STATUS 125 as above and no `BLEW.RUN`.  Key code
+      0xB4 again with the same file does the same, or go to step f.
+   d. Link at 115200: STATUS 55 between 0x24 and 0x27; `bt 20`: 20 frames a second in the companion, the clock frame
+      answered.  Switch the meter off (battery out and in): STATUS 126 / 127 again 0x4201 / 0x0BD8 (the probe at
+      power-on).
+   e. The same upload and download as in b: times, STATUS 40 .. 47 (framing / noise / overrun counters with the radio
+      connected), 117 .. 119, against the baseline.
+   f. Way back: copy the backup `BLE112.BIN` to the card as `BLEW.BIN`, key code 0xB4: STATUS 125 = 0xBF01 from the
+      a1 state, 0xFF01 from the a2 state of step g, 126 / 127 = 0x4204 / 0x093B, the link at 19200 again; key code 0xB3
+      and compare `BLE112.BIN` with the backup.
+   g. BM-1n, from the a1 state of step c (module at 115200): copy `bm1t/a2_115200_notify.bin` of the session
+      scratchpad to the card as `BLEW.BIN` (`BLE112.BIN` of step a stays).  Key code 0xB4: STATUS 125 = 0x7E01 (only
+      page 62 differed and was written, read back equal), 126 / 127 = 0x4201 / 0x0BD8.  Other values of 125: as in
+      step c.  Then the 32 KB read over Bluetooth with the companion (notify taken when offered): its time against
+      the read time recorded before the change (design.md "BM-1n design" test).
+
 ## After the tests
 - Dump the EEPROM once more; only the bytes of the actions you performed may differ (settings, calibration you ran).
 - To return to v2.05: flash the original image; settings and calibration stay readable (same EEPROM layout).

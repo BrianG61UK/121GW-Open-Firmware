@@ -12,7 +12,7 @@ with F-1.17 (exception 45, TIM3, stays active).  The countdown of the auto power
 to 3 s so the test does not wait 30 minutes.
   W1 Bluetooth on, auto power-off, HOLD: the meter is in STOP (MSI range 0), wakes, no exception stays active, the
      display is on with a reading, Bluetooth is on again (IMP-48) and status frames come
-  W2 Bluetooth off, auto power-off, the dial to another position: the meter wakes with Bluetooth still off
+  W2 Bluetooth on at the start, switched off, auto power-off, the dial to another position: the meter wakes with Bluetooth still off
 RUN LIMIT: 1 run of this script (2 boots).
 The helpers are those of test_backlight_timer.py.
 """
@@ -48,7 +48,7 @@ def run_tests(image):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     T.check('W1: Bluetooth on', T.rd(e, ADDR_BLE_ON) == 1)
     T.check('W1: auto power-off reached STOP', power_off(e))
@@ -66,6 +66,8 @@ def run_tests(image):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
+    T.check('W2: Bluetooth on at the start (F-1.48 config.inc BLE_AT_POWERUP)', T.rd(e, ADDR_BLE_ON) == 1)
+    T.ble_off(e)
     T.check('W2: Bluetooth off', T.rd(e, ADDR_BLE_ON) == 0)
     T.check('W2: auto power-off reached STOP', power_off(e))
     e.command({'dial': 3})

@@ -66,6 +66,11 @@ FUNC fn_0801C522
     bl fn_0801FDCA                          @ MSI 65.536 kHz (0x0801C55A)
     movs r0, #RCC_CFGR_SW_MSI
     bl fn_0801FE06                          @ SW = MSI (0x0801C560)
+.if BLE_BAUD_PROBE
+    ldr r1, =ble_tx_pause
+    movs r0, #0
+    strb r0, [r1]                           @ BM-2z G3r: on MSI the pump sends to our module back to back again
+.endif
     ldr r4, =SYS_WAIT_POLLS
 .Lc522_sws:                                 @ wait SWS = MSI (0x0801C564)
     bl fn_0801FE1E

@@ -236,6 +236,18 @@ class SDCard:
         # times, CMD12 answered in state data)
         self.faults = {'write_crc': 0, 'read_crc': 0, 'write_slow': 0, 'read_stall': 0, 'stop_ignored': 0,
                        'read_refused': 0, 'status_err': 0, 'read_hang': 0}
+        # test faults by block address (scripts only, never set by the UI; ORIGINAL_FIRMWARE_ISSUES.md OF-79,
+        # scripts/test_log_verify.py): lba -> (ordinals, offset).  read_faults: the k-th read of that LBA (k = lba_reads[lba]
+        # after this read, counted from the insertion) with k in ordinals (a set; None = every read) returns the byte at
+        # offset inverted (XOR 0xFF) to the host while the image keeps it: a card that sends a wrong byte with a good CRC.
+        # write_faults: the k-th write of that LBA (k = lba_writes[lba]) stores the byte inverted: media corruption the
+        # card does not report.  lba_reads / lba_writes count every block read / written per LBA, and fault_hits records
+        # (kind, lba, k) for every byte inverted, so a script finds the ordinals it needs and checks the fault was met.
+        self.read_faults = {}
+        self.write_faults = {}
+        self.lba_reads = {}
+        self.lba_writes = {}
+        self.fault_hits = []
         self.write_slow_us = 900000.0   # test fault 'write_slow': busy time of such a block (longer than the firmware's 600 ms wait)
         self.b_bits = 0                 # status bits of type B (COM_CRC_ERROR, ILLEGAL_COMMAND): reported once
         self.c_bits = 0                 # status bits of type C (cleared by read)
@@ -257,10 +269,27 @@ class SDCard:
             self.log.append(f"image read error: {e}")
             self.c_bits |= S_ERROR
             return bytes(512)
-        return d + bytes(512 - len(d))
+        d = d + bytes(512 - len(d))
+        k = self.lba_reads.get(lba, 0) + 1
+        self.lba_reads[lba] = k
+        fault = self.read_faults.get(lba)
+        if fault is not None and (fault[0] is None or k in fault[0]):  # test fault: a wrong byte with a good CRC
+            b = bytearray(d)
+            b[fault[1]] ^= 0xFF
+            d = bytes(b)
+            self.fault_hits.append(('read', lba, k))
+        return d
 
     def _write_block(self, lba, data):
         """True when the block reached the image file (flushed to the host)."""
+        k = self.lba_writes.get(lba, 0) + 1
+        self.lba_writes[lba] = k
+        fault = self.write_faults.get(lba)
+        if fault is not None and (fault[0] is None or k in fault[0]):  # test fault: the byte is stored wrong (media corruption)
+            b = bytearray(data)
+            b[fault[1]] ^= 0xFF
+            data = bytes(b)
+            self.fault_hits.append(('write', lba, k))
         try:
             self.f.seek(lba * 512)
             self.f.write(data)

@@ -14,7 +14,8 @@ The page Ld as test_bt_upload.py (card image, Bluetooth on, SETUP page Ld); the 
      Offset at the end: 0 bytes, staged 0.  READZ with len 4097: status 0x22.  Every packed window is byte for
      byte the output of the reference model emulator/tools/zdyn.py (dynamic or fixed code, whichever is shorter).
   Z4 READ (0x11) of the same file unchanged (the CRC-32 answer of 4 bytes, 8192 bytes at most).
-  Z5 READZ edge cases (zeros, abc repeated, 1 / 2 / 3 bytes, two symbols, machine code, exactly 4096 bytes of a log):
+  Z5 READZ edge cases (zeros, abc repeated, 1 / 2 / 3 bytes, two symbols, machine code, exactly 4096 bytes of a log,
+     ZF-1 fixed blocks with literals 144..147 and 148..255, HIGH1 / HIGH2):
      method and bytes as the model (method 0 when packing is not shorter), unpacked equal to the file; the time to the
      answer printed.
 RUN LIMIT: 1 run of this script (2 boots).
@@ -58,7 +59,21 @@ NOISE = bytes(_R.randrange(256) for _ in range(3000))
 _R2 = random.Random(11)
 EDGE = {'ZEROS.BIN': bytes(4096), 'ABC.TXT': b'abc' * 1000, 'ONE.TXT': b'A', 'TWO.TXT': b'AA', 'THREE.TXT': b'AAA',
         'AB.TXT': bytes(_R2.choice(b'ab') for _ in range(4000)), 'IMAGE.BIN': None,    # filled from the image
-        'EXACT.CSV': LOG[:4096]}
+        'EXACT.CSV': LOG[:4096],
+        # ZF-1: fixed blocks with literals 144..255 (F-1.32 .. F-1.46 built the 9-bit fixed codes from 286 lengths:
+        # 144..147 gave an invalid stream, 148..255 the literal minus 4)
+        'HIGH1.BIN': bytes([144, 145, 146, 147]) + b'\xff' * 200, 'HIGH2.BIN': bytes([200, 255, 148]) + b'\xff' * 300}
+HIGH = ('HIGH1.BIN', 'HIGH2.BIN')
+
+
+def old_fixed(data):
+    """zdyn.compress with the fixed code built from 286 lengths, as F-1.32 .. F-1.46 did (ZF-1)."""
+    keep = zdyn.FIXED_L
+    zdyn.FIXED_L = keep[:286]
+    try:
+        return zdyn.compress(data)[0]
+    finally:
+        zdyn.FIXED_L = keep
 
 
 def new_card():
@@ -180,6 +195,10 @@ def run_tests(image):
         raw = f.read_chunks(staged) if staged else b''
         model, _kind = zdyn.compress(data)
         want = (1, model) if len(data) >= 2 and len(model) < len(data) else (0, data)
+        if name in HIGH:
+            T.check('Z5 %s covers ZF-1: fixed block, packed, the 286-length code gives other bytes' % name,
+                    _kind == 'fixed' and len(model) < len(data) and old_fixed(data) != model,
+                    '%s, %d bytes' % (_kind, len(model)))
         T.check('Z5 %s (%d bytes): method %d, %d staged, as the model, unpacks to the file' % (name, len(data), method,
                 staged), (method, raw) == want and btft.unpack_readz(raw, n, method) == data and n == len(data)
                 and zlib.crc32(data) == crc, 'model %d bytes, answer after %.2f s' % (len(model), dt))

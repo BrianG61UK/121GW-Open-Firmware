@@ -87,6 +87,22 @@ zdef_lext:      .byte 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2            
 zdef_dext:      .byte 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6               @ extra bits of the distance codes
                 .byte 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 zdef_clord:     .byte 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15   @ code length code order
+@ zd_fixlen288 - the lengths the fixed literal / length codes are built from (ZF-1, RFC 1951 3.2.6; zdyn.py FIXED_L):
+@ 288 symbols, 286 and 287 included (never sent, but their two 8-bit lengths are counted by the canonical
+@ construction: with 286 lengths count[8] is 150 instead of 152 and every 9-bit code, literals 144..255, came out 4
+@ too low - the fault of F-1.32 .. F-1.46 found on 2026-12-18 reading BLE112.BIN)
+zd_fixlen288:   .rept 144
+                .byte 8
+                .endr
+                .rept 112
+                .byte 9
+                .endr
+                .rept 24
+                .byte 7
+                .endr
+                .rept 8
+                .byte 8
+                .endr
 
     .section .text.sys.zdef, "ax", %progbits
 
@@ -200,15 +216,21 @@ FUNC zdef
 5:  subs r7, r7, #1
     b 4b
 .Lzd_fixed:
-    bl zd_fixed_lengths
+    bl zd_fixed_lengths                     @ the lengths pass 2 writes with (zd_len, 286 + 30)
     movs r0, #3                             @ BFINAL 1, BTYPE 1
     movs r1, #3
     bl zd_bits
+    ldr r0, =zd_fixlen288                   @ the fixed literal / length codes from all 288 lengths (ZF-1); codes
+    mov r1, #288                            @ 286 and 287 land in the first two distance entries of zd_code, which
+    ldr r2, =zd_code                        @ the distance zd_canon below overwrites before anything reads them
+    bl zd_canon
+    b .Lzd_dcodes
 .Lzd_codes:
-    ldr r0, =zd_len                         @ the codes of the lengths (dynamic or fixed)
+    ldr r0, =zd_len                         @ the dynamic literal / length codes (286 lengths, 0 above HLIT)
     mov r1, #ZD_NLIT
     ldr r2, =zd_code
     bl zd_canon
+.Lzd_dcodes:
     ldr r0, =(zd_len + ZL_DIST)
     movs r1, #ZD_NDIST
     ldr r2, =(zd_code + ZF_DIST)
@@ -968,7 +990,9 @@ LFUNC zd_costs
 ENDFUNC zd_costs
 
 @ -----------------------------------------------------------------------------
-@ zd_fixed_lengths - the fixed code (RFC 1951 3.2.6) in zd_len: literal / length 8, 9, 7, 8; distances 5
+@ zd_fixed_lengths - the fixed code lengths (RFC 1951 3.2.6) in zd_len: literal / length 8, 9, 7, 8; distances 5.
+@            These 286 + 30 lengths are what pass 2 writes each code with; the literal / length codes themselves are
+@            built from zd_fixlen288 (all 288 symbols, ZF-1)
 @ Clobbers : r0-r2, flags
 @ -----------------------------------------------------------------------------
 LFUNC zd_fixed_lengths

@@ -27,13 +27,15 @@
 @     type 0x02 DATA   seq = packet number from 0, payload = the next bytes of the file
 @     type 0x03 END    all bytes sent: flush, check, copy, check the copy
 @     type 0x04 ABORT  back to waiting
-@     type 0x05 STATUS payload index(1): a diagnosis value in the answer's "next" field (bft_diag_tab: index 0 .. 116; 40 .. 48
+@     type 0x05 STATUS payload index(1): a diagnosis value in the answer's "next" field (bft_diag_tab: index 0 .. 124; 40 .. 48
 @                      are the extended link diagnosis counters and the battery voltage, ble/xdiag.s, IMP-44; 49 .. 55
 @                      the clock measurement, sys/msical.s, IMP-46; 56 read stalls ended with CMD12 (D1, F-1.39); 57 .. 69
 @                      the registers of the last read stall (D3), 70 .. 107 supply dips (D5 / D5b), 108 .. 115 what the
 @                      CMD13 polling of the last stalled sector saw and the sector (D8, F-1.44), 116 blocks whose end
-@                      did not come within 250 ms (D8b, F-1.45); in the diagnostic build HY_DIAG 56 .. 167 are
-@                      hy/hydiag.s and the values from 56 on follow at 168 .. 228)
+@                      did not come within 250 ms (D8b, F-1.45), 117 .. 119 the flow control (BW-2), 120 .. 124 the
+@                      BLE112 read-out (BW-3, BW-9); in the diagnostic build HY_DIAG 56 .. 167 are hy/hydiag.s and
+@                      the values from 56 on follow at 168 .. 236; the build with BLE_BAUD_PROBE = 1 adds 125 .. 127
+@                      (HY_DIAG: 237 .. 239), the BLE112 write and baud probe of ble/blewrite.s, BM-1t)
 @     types 0x10 .. 0x15 SD card requests (LIST, READ, CHUNK, DELETE, INFO, FORMAT; ble/bftsd.s, IMP-36, IMP-39) and
 @     0x16 / 0x17 settings (GET, PUT; ble/bftset.s, IMP-37), answered with the type 0x82 answer described in ble/bftsd.s
 @     type 0x19 LEAVE    leave the page Ld as a SETUP press does (next page Fr or CL, IMP-52), answered with status 0 first (IMP-47)
@@ -53,7 +55,8 @@
 @     Bootloader install (START kind 1, bft_install): 7 the bootloader area is not one of EEVblog's builds (nothing
 @     written); 8 battery low or below 4.80 V (nothing written); 9 the install file or a flash step failed.  After
 @     status 0 to END the meter restarts and the starter installs the bootloader (bootloader/DESIGN.md 6.4).
-@     START payload: size(4) crc32(4) [kind(1)]: kind 0 or absent = firmware file (EEVBlog.bin), 1 = install file.
+@     START payload: size(4) crc32(4) [kind(1)]: kind 0 or absent = firmware file (EEVBlog.bin), 1 = install file,
+@     2 = module image of 131072 bytes, copied to 0:BLEF.BIN (BM-2u, builds with BLE_BAUD_PROBE = 1 only, else refused).
 @     Packed (IMP-63, F-1.32): kind | 0x80 = the DATA bytes are the packed stream of the file: pieces of raw length
 @     u16 (1 .. 2048), packed length u16 (1 .. 2064) and one final dynamic-code deflate block of exactly those bytes
 @     (sys/zinf.s), or packed length 0x8000 | raw length and the raw bytes themselves; cut into packets anywhere.  size and CRC-32 are those of the unpacked file; every piece header is checked against the
@@ -252,6 +255,22 @@ bft_diag_tab:   .word bft_fails, bft_diag, sd_dg_count, sd_dg_op, sd_dg_sta, sd_
                 .word sd_dg_s_sector, sd_dg_s_sector + 2
     @ D8b (F-1.45): 116 read blocks whose end did not come within 250 ms (HY_DIAG build: 228)
                 .word sd_dg_rwait
+    @ BW-2: 117 USART2 handler passes that found the CTS input toggled (the module's RTS), 118 bytes held by CTS that
+    @ were sent with CTSE off before a clock switch, 119 links on which the stall guard switched CTS flow control off
+    @ (ble/usart.s; HY_DIAG build: 229 .. 231)
+                .word ble_cts_seen, ble_cts_forced, ble_cts_off
+    @ BW-3: 120 the result of the last BLE112 read-out, 121 its GET_CHIP_ID answer, 122 CHIPINFO0; BW-9: 123 the pin
+    @ levels of that run, 124 its role map (ble/bledump.s; HY_DIAG build: 232 .. 236)
+                .word bd_result, bd_chipid, bd_info, bd_lv, bd_map
+.if BLE_BAUD_PROBE
+    @ BM-1t (build switch BLE_BAUD_PROBE = 1 only; ble/blewrite.s; HY_DIAG build: 237 .. 239): 125 the last BLE112 page 62 /
+    @ 63 write (low byte the result BW_R_*, high byte bw_page: bits 7:6 the pages that differ, bit 6 = 62, bit 7 = 63,
+    @ bits 5:0 the page where it stopped or the last page worked on), 126 the baud probe
+    @ (low byte the result BB_R_*, high byte the module's byte at 0x1FF07), 127 the module's bytes 0x1FF08 << 8 |
+    @ 0x1FF09 (BAUD_E, BAUD_M).  Three entries: the index 0x80 (128) stays outside the table, so the companion's
+    @ update-mode probe (index 0x80, see the HY_DIAG test below) is still refused.
+                .word bw_result, bb_result, bb_baud
+.endif
 bft_diag_tab_end:
 bft_diag_wid:   .byte 2, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2
                 .byte 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2
@@ -274,11 +293,27 @@ bft_diag_wid:   .byte 2, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
                 .byte 2, 2                                  @ 106, 107 (HY_DIAG: 218, 219): stall, not watched (D5)
                 .byte 2, 2, 2, 2, 2, 2, 2, 2                @ 108 .. 115 (HY_DIAG: 220 .. 227): CMD13 polling, sector (D8)
                 .byte 2                                     @ 116 (HY_DIAG: 228): read blocks without an end in 250 ms (D8b)
+                .byte 2, 2, 2                               @ 117 .. 119 (HY_DIAG: 229 .. 231): CTS toggles, forced
+                                                            @ bytes, flow control switched off (BW-2)
+                .byte 2, 2, 2, 2, 2                         @ 120 .. 124 (HY_DIAG: 232 .. 236): BLE112 read-out (BW-3,
+                                                            @ BW-9)
+.if BLE_BAUD_PROBE
+                .byte 2, 2, 2                               @ 125 .. 127 (HY_DIAG: 237 .. 239): BLE112 write and baud
+                                                            @ probe (BM-1t)
+.endif
 bft_diag_wid_end:
 .if HY_DIAG
-    .equ BFT_DIAG_N, 229
+    .equ BFT_DIAG_N0, 237
 .else
-    .equ BFT_DIAG_N, 117
+    .equ BFT_DIAG_N0, 125
+.endif
+.if BLE_BAUD_PROBE
+    .equ BFT_DIAG_N, BFT_DIAG_N0 + 3
+.else
+    .equ BFT_DIAG_N, BFT_DIAG_N0
+.endif
+.if (HY_DIAG == 0) && (BFT_DIAG_N > 0x80)
+    .error "bft_diag_tab reaches the index 0x80 of the companion's update-mode probe"
 .endif
     .if (bft_diag_tab_end - bft_diag_tab) != 4 * BFT_DIAG_N
     .error "bft_diag_tab does not have BFT_DIAG_N entries"
@@ -291,6 +326,25 @@ bft_diag_wid_end:
     .equ BFT_T_LEAVE,   0x19                @ request: leave the page Ld as a SETUP press does (IMP-47)
 bft_name_tmp:   .asciz "0:BTLOAD.TMP"
 bft_name_img:   .asciz "0:EEVBlog.bin"
+.if BLE_BAUD_PROBE
+    @ BM-2u (build switch BLE_BAUD_PROBE = 1 only): START kind 2 = the image of the BLE112 module for ble/blewrite.s
+    @ (key code 0xBC), copied to 0:BLEF.BIN instead of EEVBlog.bin; the module itself is not touched here
+    .equ BFT_KIND_MODULE,   2               @ START kind: module image
+    .equ BFT_MODULE_SIZE,   0x20000         @ the whole flash of the CC2540: 128 KB, no other size taken
+bft_name_mod:   .asciz "0:BLEF.BIN"
+.endif
+
+    @ bft_dst reg - reg = name of the file the received data is copied to (clobbers r3, flags in the probe build)
+    .macro bft_dst reg
+    ldr \reg, =bft_name_img
+    .if BLE_BAUD_PROBE
+    ldr r3, =bft_kind
+    ldrb r3, [r3]
+    cmp r3, #BFT_KIND_MODULE
+    it eq
+    ldreq \reg, =bft_name_mod
+    .endif
+    .endm
 
     .section .text.bft, "ax", %progbits
 
@@ -691,6 +745,10 @@ LFUNC bft_finish
     @ a bootloader install file is not copied: bft_install writes it to flash, then the meter restarts
     ldr r0, =bft_kind
     ldrb r0, [r0]
+.if BLE_BAUD_PROBE
+    cmp r0, #BFT_KIND_MODULE                @ BM-2u: a module image is only copied (bft_install below writes flash)
+    beq 22f
+.endif
     cbz r0, 21f
     bl bft_install
     movs r7, r0
@@ -727,7 +785,8 @@ LFUNC bft_finish
     bhs .Lfi_end
     @ 3. copy to EEVBlog.bin (create always: the old file is replaced only now), 4. read the copy back; a failed copy is
     @    repeated from the intact temporary file (BFT_COPY_TRIES attempts), so a card hiccup does not leave EEVBlog.bin short
-    movs r4, #BFT_COPY_TRIES
+    @    (BM-2u: for a module image "EEVBlog.bin" in steps 3 to 5 reads 0:BLEF.BIN, macro bft_dst)
+22: movs r4, #BFT_COPY_TRIES
     movs r0, #0
     str r0, [sp, #8]                        @ 1 once an open of EEVBlog.bin for writing was tried (its old content may be gone)
 .Lfi_try:
@@ -741,7 +800,7 @@ LFUNC bft_finish
     movs r0, #1                             @ set before the open: a CREATE_ALWAYS that fails while it truncates the old
     str r0, [sp, #8]                        @ file may already have written its entry with size 0
     ldr r0, =bft_fil_b
-    ldr r1, =bft_name_img
+    bft_dst r1
     movs r2, #(FA_WRITE | FA_CREATE_ALWAYS)
     bl fat_f_open
     cmp r0, #0
@@ -777,7 +836,7 @@ LFUNC bft_finish
     cmp r6, #0
     bne .Lfi_retry                          @ the entry of EEVBlog.bin was not written
     movs r7, #5
-    ldr r0, =bft_name_img
+    bft_dst r0
     bl bft_file_crc
     cmp r0, #0
     bne .Lfi_retry
@@ -808,7 +867,7 @@ LFUNC bft_finish
     @ finds no file to program instead of a part of an image
     ldr r0, [sp, #8]
     cbz r0, .Lfi_end
-    ldr r0, =bft_name_img
+    bft_dst r0
     bl fat_f_unlink
 .Lfi_end:
     bl bft_card_end
@@ -835,7 +894,7 @@ ENDFUNC bft_finish
 @ -----------------------------------------------------------------------------
 LFUNC bft_install
     push {r4-r8, lr}
-    sub sp, sp, #8                          @ [sp] bytes read, [sp+4] step
+    sub sp, sp, #16                         @ [sp] bytes read, [sp+4] step, [sp+8] slot, [sp+12] 1 = update
     @ battery: the low-battery flag clear and at least 4.80 V
     movs r7, #8
     ldr r0, =v_200080F9
@@ -910,25 +969,40 @@ LFUNC bft_install
     ldr r1, [r1]
     cmp r1, r0, lsl #7
     bne .Lin_close
-    @ the bootloader area must be one of EEVblog's builds (pages 1..3 not checked): else nothing is written
+    @ first install: the bootloader area is one of EEVblog's builds (pages 1..3 not checked), slot A.  Update (F-1.49,
+    @ owner 2026-12-23): a valid two-part bootloader held intact in one slot, the other slot (blinst_open_update).
+    @ Else nothing is written.
+    movs r0, #0
+    str r0, [sp, #12]
     bl blinst_open
-    cbz r0, 1f
+    cmp r0, #0
+    bne 7f
+    ldr r0, =BLI_SLOT_A
+    str r0, [sp, #8]
+    b 1f
+7:  bl blinst_open_update
+    cmp r0, #0
+    beq 71f
     movs r7, #7
     b .Lin_close
-1:  movs r0, #6                             @ slot A: erase, header page, image
+71: str r1, [sp, #8]                        @ the free slot
+    movs r0, #1
+    str r0, [sp, #12]
+1:  movs r0, #6                             @ the slot: erase, header page, image
     str r0, [sp, #4]
-    ldr r0, =BLI_SLOT_A
-    ldr r1, =BLI_SLOT_END
+    ldr r0, [sp, #8]
+    add r1, r0, #0x6000                     @ slot size (bootloader/src/bl.inc SLOT_SIZE)
     bl bft_erase_range
     cmp r0, #0
     bne .Lin_close
-    ldr r0, =BLI_SLOT_A
+    ldr r0, [sp, #8]
     mov r1, r4
     movs r2, #2
     bl blinst_write_hp
     cmp r0, #0
     bne .Lin_close
-    ldr r8, =BLI_SLOT_A + 0x100             @ r8 = destination
+    ldr r8, [sp, #8]
+    add r8, r8, #0x100                      @ r8 = destination
 2:  cbz r6, 3f
     cmp r6, #4                              @ up to 4 half-pages (512 bytes) per card read
     ite hs
@@ -950,23 +1024,43 @@ LFUNC bft_install
 4:  movs r7, #9
     b .Lin_close
 3:  movs r7, #9
-    movs r0, #7                             @ the image in slot A has the CRC-32 of its header
+    movs r0, #7                             @ the image in the slot has the CRC-32 of its header
     str r0, [sp, #4]
     mov r0, #0xFFFFFFFF
-    ldr r1, =BLI_SLOT_A + 0x100
+    ldr r1, [sp, #8]
+    add r1, r1, #0x100
     mov r2, r5
     bl blinst_crc32
     mvns r0, r0
     ldr r1, [r4, #8]
     cmp r0, r1
     bne .Lin_close
+    movs r0, #12                            @ the image is a bootloader: initial SP in the RAM, reset vector Thumb
+    str r0, [sp, #4]                        @ inside 0x08000400 .. 0x08000400 + length (where the starter copies it)
+    ldr r3, [sp, #8]
+    ldr r0, [r3, #0x100]
+    ldr r1, =0x20000001
+    cmp r0, r1
+    blo .Lin_close
+    ldr r1, =0x2000C000
+    cmp r0, r1
+    bhi .Lin_close
+    ldr r0, [r3, #0x104]
+    tst r0, #1
+    beq .Lin_close
+    ldr r1, =0x08000400
+    cmp r0, r1
+    blo .Lin_close
+    add r1, r1, r5
+    cmp r0, r1
+    bhs .Lin_close
     movs r0, #11                            @ the whole file as RAM and flash now hold it has the CRC-32 START
     str r0, [sp, #4]                        @ announced (bft_crc, checked on the first read by bft_finish): the
     mov r0, #0xFFFFFFFF                     @ starter in bft_stage, then slot A (header page and image half-pages, in
     ldr r1, =bft_stage                      @ file order, bft_size - 0x400 bytes by step 5); covers the starter
     mov r2, #0x400                          @ bytes, the header page and the last half-page's padding, which no
-    bl blinst_crc32                         @ other check of this second read covers in full; before anything outside slot A
-    ldr r1, =BLI_SLOT_A                     @ is written
+    bl blinst_crc32                         @ other check of this second read covers in full; before anything outside the
+    ldr r1, [sp, #8]                        @ slot is written
     ldr r2, =bft_size
     ldr r2, [r2]
     sub r2, r2, #0x400
@@ -976,7 +1070,7 @@ LFUNC bft_install
     ldr r1, [r1]
     cmp r0, r1
     bne .Lin_close
-    movs r0, #8                             @ control area: erased, one INSTALL record for slot A
+    movs r0, #8                             @ control area: erased, one INSTALL record for the slot
     str r0, [sp, #4]
     ldr r0, =BLI_CTL
     ldr r1, =BLI_CTL_END
@@ -988,7 +1082,7 @@ LFUNC bft_install
     str r0, [r6, #0]
     movs r0, #BLI_CMD_INSTALL
     str r0, [r6, #4]
-    ldr r0, =BLI_SLOT_A
+    ldr r0, [sp, #8]
     str r0, [r6, #8]
     mov r0, #0xFFFFFFFF
     mov r1, r6
@@ -1001,7 +1095,12 @@ LFUNC bft_install
     bl bft_write_words
     cmp r0, #0
     bne .Lin_close
-    movs r0, #9                             @ firmware mark of the running firmware (the new bootloader starts only a
+    ldr r0, [sp, #12]                       @ update: done here; the firmware mark and the starter stay as they are
+    cmp r0, #0
+    beq 91f
+    movs r7, #0
+    b .Lin_close
+91: movs r0, #9                             @ firmware mark of the running firmware (the new bootloader starts only a
     str r0, [sp, #4]                        @ firmware with a valid mark)
     ldr r0, =BLI_FWMARK
     add r1, r0, #0x100
@@ -1064,7 +1163,7 @@ LFUNC bft_install
     strh r0, [r1]
 .Lin_ret:
     mov r0, r7
-    add sp, sp, #8
+    add sp, sp, #16
     pop {r4-r8, pc}
 ENDFUNC bft_install
 
@@ -1339,13 +1438,25 @@ LFUNC bft_packet
     ldrb r5, [r4, #14]
     lsrs r6, r5, #7
     and r5, r5, #0x7F
+.if BLE_BAUD_PROBE
+    cmp r5, #BFT_KIND_MODULE                @ BM-2u: kind 2 too
+.else
     cmp r5, #1
+.endif
     bhi .Lpk_refuse
     b 2f
 1:  cmp r0, #8
     bne .Lpk_refuse
 2:  adds r0, r4, #6
     bl bft_le32                             @ size
+.if BLE_BAUD_PROBE
+    cmp r5, #BFT_KIND_MODULE                @ BM-2u: a module image has exactly 128 KB
+    bne 5f
+    cmp r0, #BFT_MODULE_SIZE
+    bne .Lpk_refuse
+    b 4f
+5:
+.endif
     cbnz r5, 3f
     cmp r0, #BFT_MIN_SIZE                   @ firmware: 0x124 .. BFT_MAX_SIZE
     blo .Lpk_refuse

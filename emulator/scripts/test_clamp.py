@@ -147,7 +147,7 @@ def matrix(image):
         e.advance(3.0)
         if key:
             T.press(e, key, gap=1.0)
-        T.long_press(e, 'PEAK')                      # Bluetooth on: the status frames
+        T.ble_on(e)                      # Bluetooth on: the status frames
         for volts, ac in stimuli:
             e.command({'input': dict({'kind': 'V', 'value': volts, 'ac': ac}, **({'freq': 1000} if ac else {}))})
             e.advance(4.0)
@@ -217,7 +217,7 @@ def other_modes(image):
     e.command({'jack': 'mA', 'plugged': True})
     e.command({'dial': 8})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.command({'input': {'kind': 'A', 'value': 0.0123, 'ac': False}})
     e.advance(3.0)
     b13 = frame_byte13(e, 1.5)
@@ -451,7 +451,7 @@ def byte13_gates(image):
     e = T.make(image, {0x20: 0x40})                  # ratio code 2: 10 mV per A
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')                          # Bluetooth on: the status frames
+    T.ble_on(e)                          # Bluetooth on: the status frames
     e.command({'input': {'kind': 'V', 'value': 1.2, 'ac': False}})
     e.advance(4.0)
     b13 = frame_byte13(e, 1.3)
@@ -476,7 +476,7 @@ def byte13_gates(image):
     e = T.make(image, {0x20: 0x40})
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')                          # Bluetooth on: the status frames
+    T.ble_on(e)                          # Bluetooth on: the status frames
     e.command({'input': {'kind': 'V', 'value': 1.2, 'ac': False}})
     e.advance(4.0)
     T.press(e, 'MINMAX', gap=0.5)
@@ -499,7 +499,7 @@ def byte13_gates(image):
     e = T.make(image, {0x20: 0x41})                  # REL in percent (bit 0) and the ratio 10 mV per A
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.command({'input': {'kind': 'V', 'value': 1.0, 'ac': False}})
     e.advance(4.0)
     b13 = frame_byte13(e, 1.3)

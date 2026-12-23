@@ -27,6 +27,10 @@
     .equ BLCMD_MAGIC,       0x55504454      @ "TDPU": update mode requested (read by the bootloader)
     .equ RTC_BKP0R,         0x40002850      @ RTC_BASE + 0x50 (RM0038 20.6.20)
     .equ RTC_BKP1R,         0x40002854      @ RTC_BASE + 0x54 (RM0038 20.6.20)
+    .equ RTC_BKP2R,         0x40002858      @ RTC_BASE + 0x58: BM-2v speed handover, "BA" << 16 | MSITRIM << 8
+    .equ RTC_BKP3R,         0x4000285C      @ RTC_BASE + 0x5C: ~USART2_BRR << 16 | USART2_BRR (bootloader B-1.19
+                                            @ bl_ble.s bl_speed_init checks both)
+    .equ BLCMD_SPD_TAG,     0x4241          @ "BA"
     .equ BLCMD_BT_MAGIC,    0x4E4F5442      @ "BTON": a Bluetooth update has ended (bootloader DESIGN.md 6.5.1, bl.inc BKP_BT_MAGIC)
     .equ BLCMD_APB1_PWREN,  0x10000000      @ RCC_APB1ENR bit 28 PWREN (RM0038 6.3.10)
 
@@ -113,7 +117,7 @@ ENDFUNC blcmd_info
 @ -----------------------------------------------------------------------------
 @ blcmd_ble_on - Bluetooth on, the steps of a long PEAK that switches it on (key/long.s .Llp_key_peak): the transfer flag,
 @ no pending remote key, the module told (fn_0800C51A), the counter 0x20007FB0 cleared; called at power-up by a
-@ development build (config.inc BLE_AT_POWERUP)
+@ the firmware at every start (config.inc BLE_AT_POWERUP = 1, from F-1.48)
 @ Clobbers : r0-r3, r12, flags
 @ -----------------------------------------------------------------------------
 FUNC blcmd_ble_on
@@ -154,7 +158,21 @@ FUNC blcmd_update_mode
     ldr r1, [r0]
     orr r1, r1, #PWR_CR_DBP
     str r1, [r0]                            @ backup domain writable (RM0038 5.4.1)
-    ldr r0, =RTC_BKP0R
+    ldr r0, =RCC_ICSCR_MSITRIM_B            @ BM-2v H1: hand the bootloader the clock trim and the divider in use,
+    ldrb r1, [r0]                           @ read live from the registers (MSITRIM as sys/msical.s left it,
+    lsls r1, r1, #8                         @ USART2_BRR as sys/clock.s set it)
+    movw r2, #BLCMD_SPD_TAG
+    orr r1, r1, r2, lsl #16
+    ldr r0, =RTC_BKP2R
+    str r1, [r0]                            @ RTC_BKP2R = "BA" << 16 | MSITRIM << 8
+    ldr r0, =(USART2_BASE + USART_BRR)
+    ldr r1, [r0]
+    uxth r1, r1                             @ r1 = divider
+    mvns r2, r1
+    orr r1, r1, r2, lsl #16                 @ ~divider << 16 | divider
+    ldr r0, =RTC_BKP3R
+    str r1, [r0]
+    ldr r0, =RTC_BKP0R                      @ the request last: the bootloader takes the handover only with it
     ldr r1, =BLCMD_MAGIC
     str r1, [r0]
     dsb

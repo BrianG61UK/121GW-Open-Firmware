@@ -68,8 +68,15 @@ handler returns while a source is still active.
 
 Routed to unmodelled() because the machine has nothing to connect them to; the bits are stored and read back:
 mute mode (RWU, WAKE), LIN break detection (LINEN, LBDIE), synchronous clock output (CLKEN), smartcard (SCEN, NACK),
-IrDA (IREN, IRLP), single-wire half duplex (HDSEL), CTS/RTS hardware flow control (CTSE, RTSE) and the DMA enables
-(DMAT, DMAR).
+IrDA (IREN, IRLP), single-wire half duplex (HDSEL) and the DMA enables (DMAT, DMAR).
+
+Hardware flow control (27.3.13, CR3 27.6.6; BW-2 of the 121GW port)
+- CTS: the board side sets the CTS input level with set_cts(level) (1 = deasserted; the default 0 is the unmodified
+  meter, where PD3 is an open pin held low by its pull-down).  With CTSE = 1 a data frame starts only while the input
+  is 0 ("data is only transmitted when the CTS input is asserted"); a frame already running is completed.  Clearing
+  CTSE releases a held byte at once.  Every change of the input while CTSE = 1 sets SR.CTS (rc_w0, 27.6.1 bit 9).
+- RTS: rts_level() is the output: 0 (asserted) while RTSE = 1, the receiver is on and RXNE = 0 ("RTS is asserted
+  (tied to 0) when a data can be received"), else 1.
 """
 from fractions import Fraction
 from math import ceil
@@ -97,7 +104,7 @@ CR2_MASK = 0x7F6F
 CR3_EIE, CR3_IREN, CR3_IRLP, CR3_HDSEL, CR3_NACK, CR3_SCEN, CR3_DMAR, CR3_DMAT = (1 << i for i in range(8))
 CR3_RTSE, CR3_CTSE, CR3_CTSIE, CR3_ONEBIT = 1 << 8, 1 << 9, 1 << 10, 1 << 11
 CR3_MASK = 0x0FFF
-CR3_UNMODELLED = CR3_IREN | CR3_IRLP | CR3_HDSEL | CR3_NACK | CR3_SCEN | CR3_DMAR | CR3_DMAT | CR3_RTSE | CR3_CTSE
+CR3_UNMODELLED = CR3_IREN | CR3_IRLP | CR3_HDSEL | CR3_NACK | CR3_SCEN | CR3_DMAR | CR3_DMAT
 
 STOP_HALVES = {0: 2, 1: 1, 2: 4, 3: 3}          # CR2.STOP: 1, 0.5, 2, 1.5 stop bits, in half bits
 STOP_SAMPLE_HALVES = {0: 1, 1: 0, 2: 2, 3: 2}   # stop bit sample point after the stop bit starts (27.3.3)
@@ -178,6 +185,7 @@ class USART(Periph):
         self.on_break = []              # callbacks cb() at the end of every break
         self._line_irq = _LevelIrq(self, irq, self._line)
         self.remote_stop_halves = 2     # stop bits of the board side's frames, in half bits (1 stop bit)
+        self.cts_level = 0              # CTS input pin level (board side, set_cts); not changed by a peripheral reset
         self.reset()
 
     def reset(self):
@@ -299,6 +307,8 @@ class USART(Periph):
                 return
             self._tx_start("break", None, c, self._cycles(2 * low))
         elif self.tdr is not None:
+            if self.cr3 & CR3_CTSE and self.cts_level:
+                return                          # CTS deasserted: the data waits in TDR (27.6.6 CTSE)
             c = self._cycles(self._frame_halves())
             if c is None:
                 return
@@ -335,13 +345,67 @@ class USART(Periph):
         self._tx_next()
         self._line_irq.update()
 
+    # ------------------------------------------------------------------ flow control pins
+    def set_cts(self, level):
+        """Board side: CTS input level (1 = deasserted, the remote cannot take a byte)."""
+        level = 1 if level else 0
+        if level == self.cts_level:
+            return
+        self.cts_level = level
+        if self.cr3 & CR3_CTSE:
+            self.sr |= CTS                      # 27.6.1: set when the CTS input toggles, if CTSE is set
+        self._tx_next()
+        self._line_irq.update()
+
+    def rts_level(self):
+        """RTS output level: 0 while RTSE = 1, the receiver is on and RDR is empty, else 1."""
+        if self.cr3 & CR3_RTSE and self._rx_active() and not self.sr & RXNE:
+            return 0
+        return 1
+
     # ------------------------------------------------------------------ receiver
-    def rx_feed(self, data, pe=False, fe=False, noise=False):
-        """Board side: put characters on the RX line (see the module docstring)."""
+    def rx_baud(self):
+        """The receiver's baud rate from the current PCLK1 and BRR (27.3.4), None without a baud clock."""
+        d = self._bit_pclk()
+        if d is None:
+            return None
+        return float(Fraction(self.m.sysclk_hz) / self._core_per_pclk() / d)
+
+    def rx_tolerance(self):
+        """The receiver's tolerance to clock deviation, RM0038 27.3.5 Tables 153 (DIV_Fraction 0) and 154 (not 0)."""
+        over8 = bool(self.cr1 & CR1_OVER8) and not self._forced_over8_zero()
+        m9 = bool(self.cr1 & CR1_M)
+        onebit = bool(self.cr3 & CR3_ONEBIT)
+        frac0 = (self.brr & (7 if over8 else 15)) == 0
+        t153 = {False: (0.0375, 0.04375, 0.025, 0.0375), True: (0.0341, 0.0397, 0.0227, 0.0341)}
+        t154 = {False: (0.0333, 0.0388, 0.02, 0.03), True: (0.0303, 0.0353, 0.0182, 0.0273)}
+        row = (t153 if frac0 else t154)[m9]       # by M (9 data bits)
+        return row[(2 if over8 else 0) + (1 if onebit else 0)]
+
+    def rx_feed(self, data, pe=False, fe=False, noise=False, baud=None):
+        """Board side: put characters on the RX line (see the module docstring).
+        baud: the sender's baud rate (model of a sender at another speed, BM-2v).  None, or within the receiver's
+        tolerance (rx_tolerance) of rx_baud(): the bytes arrive as sent.  Outside it the receiver samples the wrong
+        bits: every frame it sees arrives with FE set and a value that is not the sent byte (the sent byte rotated
+        left by 3, XOR 0xFE: a fixed model choice with no fixed point, since b ^ rotl3(b) has an even number of ones
+        and 0xFE an odd one), and the number of frames is the line time over the receiver's frame time (at least 1
+        for at least one byte sent): a faster sender gives fewer frames, a slower one more; nothing sent, nothing
+        received."""
         if isinstance(data, int):
             data = [data]
-        for b in data:
-            self._rx_q.append((int(b), pe, fe, noise))
+        data = [int(b) for b in data]
+        rb = self.rx_baud()
+        if not data:
+            self._rx_kick()                     # as before: nothing queued, the receiver state is looked at again
+            return
+        if baud is not None and rb is not None and abs(baud - rb) / rb > self.rx_tolerance():
+            n = max(1, round(len(data) * rb / baud))
+            for i in range(n):
+                b = data[min(len(data) - 1, i * len(data) // n)]
+                self._rx_q.append(((((b << 3) | (b >> 5)) & 0xFF) ^ 0xFE, False, True, noise))
+        else:
+            for b in data:
+                self._rx_q.append((b, pe, fe, noise))
         self._rx_kick()
 
     def _rx_kick(self):
@@ -464,7 +528,8 @@ class USART(Periph):
         elif reg == CR3:
             self.cr3 = self.merge(self.cr3, off, value, size) & CR3_MASK
             if self.cr3 & CR3_UNMODELLED:
-                self.unmodelled(off, 'W')       # smartcard, IrDA, half duplex, flow control, DMA
+                self.unmodelled(off, 'W')       # smartcard, IrDA, half duplex, DMA
+            self._tx_next()                     # CTSE cleared: a held byte starts now
         elif reg == GTPR:
             self.gtpr = self.merge(self.gtpr, off, value, size) & 0xFFFF
         else:

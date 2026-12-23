@@ -10,7 +10,8 @@ uses both signs).  Each case boots its own emulator.  Checks: ck_status, the mea
 MSI frequency, MSITRIM, the number of measurements, HSE and TIM11 off afterwards, USART2 BRR and the baud on the line
 (PCLK1 / BRR) within 0.25 % of 19200 after a successful run.
   C1 nominal MSI: no walk (one 8.192 ms measurement), BRR 218 as before; the frame FA (key code 0x96) and the page Ld
-     STATUS 49 .. 55 carry the RAM values; STATUS 117 is refused (56 .. 116 are the card read diagnosis, F-1.39 .. F-1.45; BFT_DIAG_N 117, firmware/src/ble/bft.s)
+     STATUS 49 .. 55 carry the RAM values; the first index past the table is refused: 125, 128 in the BLE_BAUD_PROBE build (56 .. 116 are the card read diagnosis, F-1.39 .. F-1.45, 117 .. 124 the flow control and the BLE112 read-out, BW-2 / BW-3 / BW-9;
+     BFT_DIAG_N 125, firmware/src/ble/bft.s)
   C2 MSI +3 %, a trim code lowers it by 0.2 %: the walk goes up to +15, the clock ends within 0.1 %
   C3 MSI -3 %, a trim code lowers it by 0.2 %: the first step up is worse, the walk turns and goes down to -15
   C4 MSI +7 %: outside +-6 %, nothing changed (status 6, MSITRIM 0, BRR 218 from the nominal value)
@@ -78,7 +79,7 @@ def ppm(a, b):
 
 
 def bt_on(e):
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     return T.rd(e, ADDR_BLE_ON) == 1
 
@@ -150,8 +151,11 @@ def run_tests(image):
     want = [s['hz0'] & 0xFFFF, s['hz0'] >> 16, s['hz'] & 0xFFFF, s['hz'] >> 16, (s['trim'] & 0xFF) | s['status'] << 8,
             s['steps'], brr]
     T.check('C1: STATUS 49 .. 55 = the RAM values and BRR', st == want, '%r want %r' % (st, want))
-    a = link.send(btft.status_packet(117), timeout=3.0)
-    T.check('C1: STATUS 117 refused (status 3)', a is not None and a[1] == 3, repr(a))
+    mp = os.path.join(os.path.dirname(os.path.abspath(image)), '121gw.map')
+    probe = os.path.exists(mp) and 'bb_probe' in open(mp).read()
+    end = 128 if probe else 125                      # first index past the table: BLE_BAUD_PROBE adds 125 .. 127 (bft.s)
+    a = link.send(btft.status_packet(end), timeout=3.0)
+    T.check('C1: STATUS %d (past the table) refused (status 3)' % end, a is not None and a[1] == 3, repr(a))
 
     print('C2 MSI +3 %, a trim code lowers it by 0.2 %')
     e = boot(image, 30000, -2000)

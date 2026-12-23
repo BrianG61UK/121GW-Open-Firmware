@@ -222,7 +222,7 @@ def page_ld(image, card, link2):
     e = T.make(image)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.long_press(e, 'PEAK')
+    T.ble_on(e)
     e.advance(1.0)
     start = len(e.ble_rx)
     if link2:
@@ -258,12 +258,16 @@ def run_tests(image):
     stimulus(el, 11.0)
     el.advance(1.0)                                  # the last readings leave
     plain = list(el.built)
-    raw = bytes(el.ble_rx[n0l:])
-    i = raw.find(C.key_frame(0xA8))
+    for _ in range(30):                              # every frame built so far, also one built just now: at most 3 s
+        raw = bytes(el.ble_rx[n0l:])
+        i = raw.find(C.key_frame(0xA8))
+        dec = Decoder()
+        dec.feed(raw[i + 5:] if i >= 0 else b'')
+        if len(dec.readings) >= len(plain):
+            break
+        el.advance(0.1)
     T.check('L1: 0xA8 echoed (plain, before the blocks)', i >= 0)
-    dec = Decoder()
-    dec.feed(raw[i + 5:])
-    got = dec.readings
+    got = dec.readings[:len(plain)]
     T.check('L1: link 2 delivered readings', len(got) >= 15, '%d readings, %d blocks' % (len(got), len(dec.blocks)))
     diff = next((k for k in range(min(len(got), len(plain))) if got[k] != plain[k]), None)
     T.check('L1: every built frame delivered, byte for byte, in order', got == plain,

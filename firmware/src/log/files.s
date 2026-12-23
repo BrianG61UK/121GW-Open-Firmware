@@ -13,8 +13,16 @@
 @ failed series of attempts a "forced" file is started whose name is derived from the previous name and log_file_seq
 @ (log_build_suffix_name).
 @
-@ Everything is as in v2.05, including the CSV bytes written; the only change in this file is the form of
-@ log_write_session (state machine, IMP-06).
+@ Everything is as in v2.05, including the CSV bytes written, except the form of log_write_session (state machine, IMP-06)
+@ and the flush unit of V1i-1 (ORIGINAL_FIRMWARE_ISSUES.md OF-79): the bytes of the file's last sector before the end of
+@ the good data (the prefix) are read from the card twice and compared (log_read_prefix), then written again from log_buf
+@ with the flush (log_write_prefix), so every flush starts on a sector boundary; log_verify_file reports a differing
+@ byte (v2.05 never did); a failed verify is followed by up to 2 rounds of rewrite and verify (log_rewrite_flush,
+@ log_verify_rounds); when all fail the counters saved before the write are restored (log_save_flush_state), so the next
+@ attempt writes the same rows with the same numbers; the closing MIN / MAX rows take the same path.  V1i-1e: the prefix
+@ written comes from a RAM copy of the last two equal reads (log_prefix_good); after a rollback (log_prefix_dirty) the
+@ next attempt on the same end of data writes that copy without reading the card: every failed round wrote the prefix
+@ bytes too, and a byte the card stored wrong there reads back the same in both reads, so the compare cannot see it.
 @
 
     .syntax unified
@@ -114,6 +122,33 @@
     .global log_write_state, log_write_result
 log_write_state:  .space 1                  @ LOGW_*
 log_write_result: .space 1                  @ result of the last completed write: 0 written, 1 failed
+    .popsection
+
+@ V1i-1 flush unit state (OF-79).  Own section .bss_port.ylog: link/121gw.ld:72 sorts the .bss_port input sections by
+@ name, so it lies between .bss_port.xdiag and .bss_port.zdef and only the zdef / zinf work buffers (reached by symbol
+@ only) move; .bss_port.cal and .bss_port.nvm keep their addresses.  Widths are those of the variables copied.
+@ V1i-1e (OF-79): log_prefix_good holds the prefix of the last two equal reads, with its sector start and length;
+@ log_prefix_dirty = 1 after a rollback on that same end of data: its failed rounds rewrote that sector's prefix on the
+@ card unverified, so the next attempt writes the copy instead of reading the card again (log_read_prefix,
+@ log_verify_rounds).
+@ V1i-1f (OF-79): log_prefix_vsn identifies the card of the copy; log_repair_prefix writes the copy back into the old file
+@ only on the card with that serial (new-file branch of log_session_once, closing give-up).
+    .pushsection .bss_port.ylog, "aw", %nobits
+    .balign 4
+    .global log_good_size, log_save_pending, log_save_row_no, log_save_blocks, log_prefix_len
+    .global log_prefix_cnt, log_prefix_sec, log_prefix_vsn, log_prefix_good, log_prefix_dirty
+log_good_size:    .space 4                  @ u32 end of the good data before the running write (log_file_size; 0 for a new file)
+log_save_pending: .space 4                  @ u32 copy of log_pending (0x20007D44) before the running write
+log_save_row_no:  .space 4                  @ u32 copy of log_row_no (0x20007D40) before the running write
+log_save_blocks:  .space 4                  @ u32 copy of log_blocks (0x20007D34) before the running write
+log_prefix_len:   .space 2                  @ u16 bytes of the prefix read by log_read_prefix (0..511), 0 once written
+log_prefix_cnt:   .space 2                  @ u16 bytes held in log_prefix_good (p of the copy, 1..511; 0 = no copy)
+log_prefix_sec:   .space 4                  @ u32 file offset s of the sector the copy belongs to (a multiple of 512)
+log_prefix_vsn:   .space 4                  @ u32 volume serial number of the card at the rollback that set log_prefix_dirty = 1
+log_prefix_good:  .space 512                @ bytes [s, s + p) of the file as read twice equal by log_read_prefix
+log_prefix_dirty: .space 1                  @ u8 1 = after a rollback on (s, p): the next attempt writes the copy unread
+                                            @    (log_prefix_vsn holds the card's serial); 2 = the same, but the serial
+                                            @    could not be read at that rollback, so log_repair_prefix does not write
     .popsection
 
 @ -----------------------------------------------------------------------------
@@ -240,20 +275,46 @@ ENDFUNC log_write_session
 @ log_session_once - one SD session: bring the card up, write the pending rows, verify, clean up
 @ Replaces  : 0x0801D1A8 FUN_0801D1A8 (v2.05), called by log_write_step
 @ In        : -
-@ Out       : r0 = 0 the session wrote and verified its rows, 1 no card (bring-up failed), 3 file could not be created, 4 file could
-@             not be opened, 5 seek failed, 7 flush failed, 8 verification failed (error codes shown as SdExx)
+@ Out       : r0 = 0 the session wrote its rows and read them back equal, 1 no card (bring-up failed), 3 file could not be
+@             created, 4 file could not be opened, 5 seek failed or the two prefix reads differ or failed (log_read_prefix),
+@             7 flush failed, 8 the read-back still differed or failed after 2 rounds of rewrite (error codes shown as SdExx)
 @ Clobbers  : r0-r3, r12, flags (v2.05 regeffects.txt; r4-r11 preserved)
 @ Context   : main only; holds the card-session clock (PLL 32 MHz, IMP-41) from its first to its last instruction (sys_clock_select(1) .. (0), v2.05 0x0801D1B2 / 0x0801D372)
-@ RAM       : reads/writes log_new_file, log_header_due, log_closing, log_file_seq, log_row_no, log_blocks, log_file_size,
-@             log_flush_start, log_bytes_total, log_limit_hit, log_active, log_error_code, ui_refresh_request, bat_low
+@ RAM       : reads/writes log_new_file, log_header_due, log_closing, log_file_seq, log_row_no, log_blocks, log_pending,
+@             log_file_size, log_flush_start, log_bytes_total, log_limit_hit, log_active, log_error_code, ui_refresh_request,
+@             bat_low, log_flush_failed; port RAM log_prefix_len (cleared at entry), log_good_size, log_save_pending,
+@             log_save_row_no, log_save_blocks (log_save_flush_state), log_prefix_good / log_prefix_sec / log_prefix_cnt
+@             (log_read_prefix), log_prefix_dirty (log_read_prefix, log_verify_rounds); new-file branch: log_prefix_dirty
+@             (= 0) and log_prefix_cnt (= 0) before log_select_file; log_repair_prefix's RAM when it runs
+@ Calls     : sys_clock_select, sd_bringup_retry, fat_f_mount, log_select_file, log_save_flush_state, log_read_prefix,
+@             log_open_and_seek, log_flush_records, log_set_file_time, fat_f_close, fat_f_tell, log_verify_rounds, log_stop,
+@             fn_0801A32A, log_write_prefix, log_write_minmax_rows, log_repair_prefix, sd_power_off
+@ Repair    : V1i-1f (OF-79).  log_prefix_dirty set means a rollback left [s, s + p) of the file unverified on the card.
+@             New-file branch (v2.05 0x0801D1D8, before log_bytes_total = 0, after bring-up and f_mount): flag set ->
+@             log_repair_prefix on the old file; then log_prefix_dirty = 0 and log_prefix_cnt = 0 always.  Closing, 20
+@             failed tries: flag set -> fat_f_close (result not used), log_repair_prefix, then log_set_file_time as before;
+@             a failed repair keeps the flag for the next run's first session.  At most 2 repairs per file.  A failed
+@             repair shows SdE09; the session result is not changed by it.
 @ Spec      : v2.05 listing 0x0801D1A8..0x0801D37B
 @ Note      : a session never touches the EEPROM; a missing, full or removed card only changes the returned code.
+@             V1i-1 (OF-79), both writes of a session (the rows / header write and the closing MIN / MAX write) form one
+@             flush unit: counters saved (log_save_flush_state; good size = log_file_size, 0 for a file just created),
+@             on an existing file the prefix read twice and compared (log_read_prefix), the seek to the sector boundary
+@             (log_open_and_seek), the prefix written again (log_write_prefix, inside log_flush_records on the rows path),
+@             the write, close, f_tell, then log_verify_rounds (read back, up to 2 rounds of rewrite + read back, and when
+@             all fail: log_file_size = log_good_size and log_pending / log_row_no / log_blocks restored, result 8).
+@             v2.05 instead took back 60 rows and one block whenever log_row_no >= 60 and never restored log_pending, and
+@             its read-back never reported a differing byte (0x0801F778), so only an open / seek / read failure got here.
+@             A failed closing try (prefix, open / seek, write or read back) counts as one of its 20 tries; after 20 the
+@             MIN / MAX rows are given up and the session ends with 0, as in v2.05.
 @ -----------------------------------------------------------------------------
 FUNC log_session_once
     push    {r4, r5, r6, lr}                @ 0801D1A8 push {r4, r5, r6, lr}
     movs    r4, #0                          @ 0801D1AA r4 = 0
     movs    r5, #0                          @ 0801D1AC r5 = 0
     movs    r6, #0                          @ 0801D1AE r6 = 0
+    ldr     r0, =log_prefix_len             @ V1i-1 step a: no prefix is pending at the start of a session, so a new file
+    strh    r4, [r0]                        @ (log_force_new_file) never gets an earlier file's prefix (r4 = 0)
     @ the card-session clock for the SD access (PLL 32 MHz, IMP-41)
     movs    r0, #1                          @ 0801D1B0 r0 = 1
     bl      sys_clock_select                @ 0801D1B2 call sys_clock_select
@@ -274,6 +335,19 @@ FUNC log_session_once
     ldrb    r0, [r0]                        @ 0801D1D2 r0 = u8 [log_new_file]
     cmp     r0, #0                          @ 0801D1D4 compare r0 with 0
     beq     .Llog_session_once_D21C         @ 0801D1D6 if (r0 == 0) goto 0x801D21C
+    @ V1i-1f (OF-79): a rollback left the old file's [s, s + p) unverified (log_prefix_dirty set): write the copy back
+    @ into the old file (still named by log_name_ptr, its end in log_file_size) before the new file is chosen; then the
+    @ copy and the flag end here, whatever the repair's result, so a copy never meets the new file
+    ldr     r0, =log_prefix_dirty
+    ldrb    r0, [r0]
+    cbz     r0, .Llso_no_repair             @ flag clear: nothing to repair
+    bl      log_repair_prefix               @ r0 = 0 repaired, 9 not (SdE09 set)
+.Llso_no_repair:
+    movs    r0, #0
+    ldr     r1, =log_prefix_dirty
+    strb    r0, [r1]                        @ log_prefix_dirty = 0
+    ldr     r1, =log_prefix_cnt
+    strh    r0, [r1]                        @ log_prefix_cnt = 0: no copy
     movs    r0, #0                          @ 0801D1D8 r0 = 0
     @ new file: no bytes written yet; log_select_file(10) tries up to 10 numbers
     ldr.w   r1, =log_bytes_total            @ 0801D1DA r1 = &log_bytes_total
@@ -297,19 +371,32 @@ FUNC log_session_once
     movs    r0, #1                          @ 0801D20C r0 = 1
     ldr.w   r1, =log_header_due             @ 0801D20E r1 = &log_header_due
     strb    r0, [r1]                        @ 0801D212 u8 [log_header_due] = r0
+    @ V1i-1 step e': the file was just created empty, so a failed write rolls back to size 0 (as v2.05's log_flush_start
+    @ = f_tell = 0 of log_write_header); log_file_size may still hold the previous file's size here
+    movs    r0, #0
+    bl      log_save_flush_state            @ log_good_size = 0, counters saved
     b       .Llog_session_once_D224         @ 0801D214 goto 0x801D224
     @ could not create the file: error 3
 .Llog_session_once_D216:                @ v2.05 0x0801D216, reached from 0x0801D1F4
     movs    r0, #3                          @ 0801D216 r0 = 3
     movs    r5, r0                          @ 0801D218 r5 = r0
     b       .Llog_session_once_D224         @ 0801D21A goto 0x801D224
-    @ existing file: reopen it for writing and seek to log_file_size (20 tries)
+    @ existing file: save the counters (good size = log_file_size, V1i-1 step e'), read the prefix twice (step b; a
+    @ difference or a FatFs error is r5 = 5: no open, no write, the rows stay pending), then reopen the file for writing
+    @ and seek to log_file_size - log_prefix_len, a sector boundary (20 tries)
 .Llog_session_once_D21C:                @ v2.05 0x0801D21C, reached from 0x0801D1D6
+    ldr     r0, =log_file_size
+    ldr     r0, [r0]
+    bl      log_save_flush_state
+    bl      log_read_prefix                 @ r0 = 0 equal (log_prefix_len = p), 5 differ / error
+    movs    r5, r0
+    cmp     r5, #0
+    bne     .Llog_session_once_D224         @ to the r5 != 0 path of a failed seek (v2.05 0x0801D226)
     movs    r0, #0x14                       @ 0801D21C r0 = 0x14
     bl      log_open_and_seek               @ 0801D21E call log_open_and_seek
     movs    r5, r0                          @ 0801D222 r5 = r0
     @ flush the pending rows (or the header); a failure is error 7
-.Llog_session_once_D224:                @ v2.05 0x0801D224, reached from 0x0801D214, 0x0801D21A (0x0801D20A removed, OF-60)
+.Llog_session_once_D224:                @ v2.05 0x0801D224, reached from 0x0801D214, 0x0801D21A (0x0801D20A removed, OF-60), the log_read_prefix failure
     uxtb    r5, r5                          @ 0801D224 r5 = u8(r5)
     cmp     r5, #0                          @ 0801D226 compare r5 with 0
     bne     .Llog_session_once_D236         @ 0801D228 if (r5 != 0) goto 0x801D236
@@ -329,7 +416,8 @@ FUNC log_session_once
 .Llog_session_once_D244:                @ v2.05 0x0801D244, reached from 0x0801D23A
     ldr.w   r0, =log_fil                    @ 0801D244 r0 = &log_fil
     bl      fat_f_close                     @ 0801D248 call fat_f_close
-    @ read the file back and compare it with log_buf (log_verify_file)
+    @ read the file back and compare it with log_buf; on a difference up to 2 rounds of rewrite + read back, then the
+    @ rollback (log_verify_rounds, V1i-1 steps f / g)
 .Llog_session_once_D24C:                @ v2.05 0x0801D24C, reached from 0x0801D242
     uxtb    r5, r5                          @ 0801D24C r5 = u8(r5)
     cmp     r5, #0                          @ 0801D24E compare r5 with 0
@@ -339,38 +427,16 @@ FUNC log_session_once
     @ log_file_size = size reported by f_close/f_tell
     ldr.w   r1, =log_file_size              @ 0801D25A r1 = &log_file_size
     str     r0, [r1]                        @ 0801D25E u32 [log_file_size] = r0
-    bl      log_verify_file                 @ 0801D260 call log_verify_file
+    @ v2.05 0x0801D260..0x0801D2A4 called log_verify_file alone and, on a failure, set log_file_size = log_flush_start,
+    @ log_flush_failed = 1 and took back 60 rows and one block when log_row_no >= 60 (OF-79); log_verify_rounds
+    @ restores the counters saved before this write instead
+    bl      log_verify_rounds               @ r0 = 0 read back equal (first pass or a rewrite round), 8 all rounds failed, rolled back
     movs    r5, r0                          @ 0801D264 r5 = r0
-    uxtb    r5, r5                          @ 0801D266 r5 = u8(r5)
-    cmp     r5, #0                          @ 0801D268 compare r5 with 0
-    beq     .Llog_session_once_D2A6         @ 0801D26A if (r5 == 0) goto 0x801D2A6
-    @ verification failed: go back to the size before this flush, mark the flush failed; a whole block of 60 rows is taken back
-    ldr.w   r0, =log_flush_start            @ 0801D26C r0 = &log_flush_start
-    ldr     r0, [r0]                        @ 0801D270 r0 = u32 [log_flush_start]
-    ldr.w   r1, =log_file_size              @ 0801D272 r1 = &log_file_size
-    str     r0, [r1]                        @ 0801D276 u32 [log_file_size] = r0
-    movs    r0, #1                          @ 0801D278 r0 = 1
-    ldr.w   r1, =log_flush_failed           @ 0801D27A r1 = &log_flush_failed
-    strb    r0, [r1]                        @ 0801D27E u8 [log_flush_failed] = r0
-    ldr.w   r0, =log_row_no                 @ 0801D280 r0 = &log_row_no
-    ldr     r0, [r0]                        @ 0801D284 r0 = u32 [log_row_no]
-    cmp     r0, #0x3c                       @ 0801D286 compare r0 with 0x3c
-    blo     .Llog_session_once_D2A6         @ 0801D288 if (r0 <u 0x3c) goto 0x801D2A6
-    ldr.w   r0, =log_row_no                 @ 0801D28A r0 = &log_row_no
-    ldr     r0, [r0]                        @ 0801D28E r0 = u32 [log_row_no]
-    subs    r0, #0x3c                       @ 0801D290 r0 -= 0x3c
-    ldr.w   r1, =log_row_no                 @ 0801D292 r1 = &log_row_no
-    str     r0, [r1]                        @ 0801D296 u32 [log_row_no] = r0
-    ldr.w   r0, =log_blocks                 @ 0801D298 r0 = &log_blocks
-    ldr     r0, [r0]                        @ 0801D29C r0 = u32 [log_blocks]
-    subs    r0, r0, #1                      @ 0801D29E r0 = r0 - 1
-    ldr.w   r1, =log_blocks                 @ 0801D2A0 r1 = &log_blocks
-    str     r0, [r1]                        @ 0801D2A4 u32 [log_blocks] = r0
-.Llog_session_once_D2A6:                @ v2.05 0x0801D2A6, reached from 0x0801D26A, 0x0801D288
+.Llog_session_once_D2A6:                @ v2.05 0x0801D2A6, reached from the result of log_verify_rounds (v2.05 0x0801D26A, 0x0801D288)
     uxtb    r5, r5                          @ 0801D2A6 r5 = u8(r5)
     cmp     r5, #0                          @ 0801D2A8 compare r5 with 0
     bne     .Llog_session_once_D2BE         @ 0801D2AA if (r5 != 0) goto 0x801D2BE
-    @ verified: the header is no longer due
+    @ read back equal: the header is no longer due (after a rollback it stays due, the next attempt writes it at 0)
     ldr.w   r0, =log_header_due             @ 0801D2AC r0 = &log_header_due
     ldrb    r0, [r0]                        @ 0801D2B0 r0 = u8 [log_header_due]
     cmp     r0, #0                          @ 0801D2B2 compare r0 with 0
@@ -421,7 +487,12 @@ FUNC log_session_once
     movs    r0, #1                          @ 0801D31E r0 = 1
     ldr.w   r1, =ui_refresh_request         @ 0801D320 r1 = &ui_refresh_request
     strb    r0, [r1]                        @ 0801D324 u8 [ui_refresh_request] = r0
-    @ the log is closing: append the minimum and maximum rows (up to 20 tries), then set the file time stamp
+    @ the log is closing: append the minimum and maximum rows (up to 20 tries), then set the file time stamp.
+    @ V1i-1: each try is a whole flush unit (save, prefix read twice, seek to the sector boundary, prefix written again,
+    @ MIN / MAX rows, close, f_tell, read back with up to 2 rewrite rounds); v2.05 wrote the rows after a seek that read
+    @ the last sector once and never read them back (OF-79).  A non-zero log_read_prefix, log_open_and_seek,
+    @ log_write_prefix, log_write_minmax_rows or log_verify_rounds is one failed try (r6 + 1); log_verify_rounds has then
+    @ already set log_file_size = log_good_size.  r6 counts the tries, r4 is free here (last read at 0x0801D236).
 .Llog_session_once_D326:                @ v2.05 0x0801D326, reached from 0x0801D2F6, 0x0801D300
     uxtb    r5, r5                          @ 0801D326 r5 = u8(r5)
     cmp     r5, #0                          @ 0801D328 compare r5 with 0
@@ -438,20 +509,51 @@ FUNC log_session_once
 .Llog_session_once_D342:                @ v2.05 0x0801D342, reached from 0x0801D360
     uxtb    r6, r6                          @ 0801D342 r6 = u8(r6)
     cmp     r6, #0x14                       @ 0801D344 compare r6 with 0x14
-    bge     .Llog_session_once_D362         @ 0801D346 if (r6 >= 0x14) goto 0x801D362
+    bge     .Llso_give_up                   @ 0801D346 if (r6 >= 0x14) goto 0x801D362 (V1i-1f: through .Llso_give_up)
+    ldr     r0, =log_file_size              @ V1i-1 step e: good size = log_file_size of the good rows write
+    ldr     r0, [r0]
+    bl      log_save_flush_state
+    bl      log_read_prefix                 @ V1i-1 step b: prefix read twice; 5 = differ / error: a failed try
+    cmp     r0, #0
+    bne     .Llog_session_once_D35E
     movs    r0, #0x14                       @ 0801D348 r0 = 0x14
-    bl      log_open_and_seek               @ 0801D34A call log_open_and_seek
+    bl      log_open_and_seek               @ 0801D34A call log_open_and_seek (seek to log_file_size - log_prefix_len)
     movs    r5, r0                          @ 0801D34E r5 = r0
     uxtb    r5, r5                          @ 0801D350 r5 = u8(r5)
     cmp     r5, #0                          @ 0801D352 compare r5 with 0
     bne     .Llog_session_once_D35E         @ 0801D354 if (r5 != 0) goto 0x801D35E
+    bl      log_write_prefix                @ V1i-1 step d: log_buf_len = 0 on every try, the prefix written first
+    cmp     r0, #0
+    bne     .Llog_session_once_D35E
     bl      log_write_minmax_rows           @ 0801D356 call log_write_minmax_rows
     cmp     r0, #0                          @ 0801D35A compare r0 with 0
-    beq     .Llog_session_once_D362         @ 0801D35C if (r0 == 0) goto 0x801D362
-.Llog_session_once_D35E:                @ v2.05 0x0801D35E, reached from 0x0801D354
+    bne     .Llog_session_once_D35E         @ 0801D35C v2.05: if (r0 == 0) goto 0x801D362 (no close, no read back)
+    ldr     r0, =log_fil                    @ V1i-1 step f: close, then the size and the read back as on the rows path
+    bl      fat_f_close
+    ldr     r0, =log_fil
+    bl      fat_f_tell
+    ldr     r1, =log_file_size
+    str     r0, [r1]                        @ log_file_size = f_tell of the good try (rolled back when the rounds fail)
+    bl      log_verify_rounds
+    cmp     r0, #0
+    beq     .Llog_session_once_D362         @ read back equal: the try succeeded
+.Llog_session_once_D35E:                @ v2.05 0x0801D35E, reached from 0x0801D354; V1i-1 also every failed step of a try
     adds    r6, r6, #1                      @ 0801D35E r6 = r6 + 1
     b       .Llog_session_once_D342         @ 0801D360 goto 0x801D342
-.Llog_session_once_D362:                @ v2.05 0x0801D362, reached from 0x0801D346, 0x0801D35C
+    @ V1i-1f (OF-79): 20 failed tries.  With log_prefix_dirty set the last rollback left [s, s + p) of the file unverified:
+    @ close the file (result not used, as log_set_file_time's f_close 0x0801D384) and write the copy back
+    @ (log_repair_prefix).  A failed repair leaves the flag set, so the first session of the next run repairs again.
+.Llso_give_up:
+    ldr     r0, =log_prefix_dirty
+    ldrb    r0, [r0]
+    cbz     r0, .Llog_session_once_D362     @ flag clear: the MIN / MAX rows are given up as v2.05
+    ldr     r0, =log_fil
+    bl      fat_f_close
+    bl      log_repair_prefix               @ r0 = 0 repaired, 9 not (SdE09 set); the session result stays 0
+.Llog_session_once_D362:                @ v2.05 0x0801D362, reached from 0x0801D346, 0x0801D35C (V1i-1: after log_verify_rounds)
+    @ r5 = 0 also after 20 failed tries (the MIN / MAX rows are then given up, as v2.05).  After a good try
+    @ log_set_file_time's f_close meets the file log_verify_file closed already (its result is not used, 0x0801D384);
+    @ after a last try that failed in its write the file is still open and that f_close writes it out, as in v2.05
     movs    r0, #0                          @ 0801D362 r0 = 0
     movs    r5, r0                          @ 0801D364 r5 = r0
     movs    r0, #0                          @ 0801D366 r0 = 0
@@ -603,15 +705,19 @@ ENDFUNC log_set_file_time
 
 @ -----------------------------------------------------------------------------
 @ log_open_and_seek - open the existing log file for writing and seek to the end of the good data
-@ Replaces  : 0x0801D48C FUN_0801D48C (v2.05), called by log_session_once
+@ Replaces  : 0x0801D48C FUN_0801D48C (v2.05), called by log_session_once and log_repair_prefix (V1i-1f)
 @ In        : r0 = tries (the callers pass 20; v2.05 loops 0x15 = 21 times, see Note)
 @ Out       : r0 = 0 ok, 4 f_open failed, 5 f_lseek failed
 @ Clobbers  : r0-r3, r12, flags (v2.05 regeffects.txt; r4-r11 preserved)
 @ Context   : main only
-@ RAM       : reads log_name_ptr, log_file_size; writes log_fresult, log_flush_failed, log_flush_start
+@ RAM       : reads log_name_ptr, log_file_size, log_prefix_len (port RAM); writes log_fresult, log_flush_failed, log_flush_start
 @ Spec      : v2.05 listing 0x0801D48C..0x0801D519
 @ Note      : the argument is not used; both retry loops end after 21 attempts (cmp r6, #0x15).  Open mode 2 = FA_WRITE.
 @             After the seek, log_flush_start = f_tell and log_flush_failed is cleared.
+@             V1i-1 (OF-79): the seek goes to log_file_size - log_prefix_len, the start of the file's last sector, whose
+@             earlier bytes log_read_prefix read twice and log_write_prefix writes again; a seek to a sector boundary reads
+@             nothing from the card.  v2.05 seeked to log_file_size, and that seek's single read of the sector supplied
+@             the sector's earlier bytes to the write unchecked.  log_prefix_len is 0 on a new file (p = 0).
 @ -----------------------------------------------------------------------------
 FUNC log_open_and_seek
     push    {r4, r5, r6, lr}                @ 0801D48C push {r4, r5, r6, lr}
@@ -646,10 +752,13 @@ FUNC log_open_and_seek
     bne     .Llog_open_and_seek_D514        @ 0801D4CC if (r0 != 0) goto 0x801D514
     movs    r0, #0                          @ 0801D4CE r0 = 0
     movs    r6, r0                          @ 0801D4D0 r6 = r0
-    @ f_lseek(log_fil, log_file_size) up to 21 times; r5 = 5 when all fail
+    @ f_lseek(log_fil, log_file_size - log_prefix_len) up to 21 times; r5 = 5 when all fail
 .Llog_open_and_seek_D4D2:               @ v2.05 0x0801D4D2, reached from 0x0801D50E
     ldr.w   r0, =log_file_size              @ 0801D4D2 r0 = &log_file_size
     ldr     r1, [r0]                        @ 0801D4D6 r1 = u32 [log_file_size]
+    ldr     r0, =log_prefix_len             @ V1i-1 step c: back to the sector boundary s = size - p
+    ldrh    r0, [r0]
+    subs    r1, r1, r0
     ldr.w   r0, =log_fil                    @ 0801D4D8 r0 = &log_fil
     bl      fat_f_lseek                     @ 0801D4DC call fat_f_lseek
     ldr.w   r1, =log_fresult                @ 0801D4E0 r1 = &log_fresult
@@ -681,6 +790,416 @@ ENDFUNC log_open_and_seek
     .ltorg
 
 @ -----------------------------------------------------------------------------
+@ log_save_flush_state - save the end of the good data and the row counters before a write of the log file
+@ Replaces  : - (new, V1i-1 step e / e', OF-79), called by log_session_once before each write (rows path, each closing try)
+@             and by log_repair_prefix (V1i-1f)
+@ In        : r0 = end of the good data (log_file_size on an existing file, 0 for a file just created)
+@ Out       : -
+@ Clobbers  : r0, r1, flags (r2-r12 preserved)
+@ Context   : main only
+@ RAM       : writes log_good_size (= r0), log_save_pending (= log_pending 0x20007D44), log_save_row_no (= log_row_no
+@             0x20007D40), log_save_blocks (= log_blocks 0x20007D34); all u32, port RAM .bss_port.ylog
+@ Calls     : -
+@ Note      : log_verify_rounds restores these four when every read back of the write failed, so the next attempt seeks
+@             to the old end and writes the same rows with the same numbers (log_flush_records rewrites ring slots
+@             0..log_pending-1 from log_row_no + 1).
+@ -----------------------------------------------------------------------------
+FUNC log_save_flush_state
+    ldr     r1, =log_good_size
+    str     r0, [r1]                        @ log_good_size = r0
+    ldr     r0, =log_pending
+    ldr     r0, [r0]
+    ldr     r1, =log_save_pending
+    str     r0, [r1]                        @ log_save_pending = log_pending
+    ldr     r0, =log_row_no
+    ldr     r0, [r0]
+    ldr     r1, =log_save_row_no
+    str     r0, [r1]                        @ log_save_row_no = log_row_no
+    ldr     r0, =log_blocks
+    ldr     r0, [r0]
+    ldr     r1, =log_save_blocks
+    str     r0, [r1]                        @ log_save_blocks = log_blocks
+    bx      lr
+ENDFUNC log_save_flush_state
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_read_prefix - read the bytes of the file's last sector before log_file_size twice and compare them
+@ Replaces  : - (new, V1i-1 step b, OF-79), called by log_session_once before log_open_and_seek (existing-file path and
+@             each closing try)
+@ In        : -
+@ Out       : r0 = 0 the two reads are equal, or there is no prefix (p = 0), or the copy is used (log_prefix_dirty != 0
+@             and (s, p) = (log_prefix_sec, log_prefix_cnt)); 5 the reads differ or a FatFs call failed (the code
+@             log_open_and_seek returns for a failed seek, so the caller skips the open and the write)
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved: pushed r4-r7 with lr, popped on the one exit)
+@ Context   : main only; inside a card session (log_session_once)
+@ RAM       : reads log_file_size, log_name_ptr, log_prefix_dirty, log_prefix_sec, log_prefix_cnt; writes log_prefix_len
+@             (0 at entry, p when equal or when the copy is used), log_prefix_dirty (= 0 when it was set and (s, p) is not
+@             the copy's, V1i-1f m2), log_verify_buf 0x20006EA8 (read 1, p <= 0x1FF bytes of
+@             its 0x200), log_read_count; with log_prefix_dirty = 0 and both reads equal also log_prefix_good[0 .. p)
+@             (= read 1), log_prefix_sec (= s), log_prefix_cnt (= p); uses 20 bytes of stack (16-byte piece buffer +
+@             4 bytes that hold the piece length across the f_read call), released on the one exit
+@ Calls     : fat_f_open, fat_f_lseek, fat_f_read, fat_f_close (none when p = 0 or the copy is used)
+@ Note      : p = log_file_size AND 0x1FF, s = log_file_size - p.  Each read is its own fat_f_open (FA_READ) /
+@             fat_f_lseek(s) / fat_f_read / fat_f_close, so each is a new card read of that sector (f_open re-initialises
+@             the FIL, ff16_file.s:924-933; disk_read has no cache, diskio.s:1213-1238).  Read 1 goes to log_verify_buf in one
+@             fat_f_read of p bytes; read 2 in 16-byte pieces to the stack, the last piece p mod 16 bytes, each compared
+@             with read 1.  Equal: read 1 is copied to log_prefix_good (only while log_prefix_dirty = 0) and
+@             log_prefix_len = p; log_write_prefix later appends log_prefix_good to log_buf and the file.
+@             V1i-1e (OF-79): log_verify_rounds sets log_prefix_dirty after a rollback whose log_good_size is s + p of the
+@             copy, and sets log_file_size to that log_good_size.  The failed rounds rewrote [s, s + p) unverified, so a
+@             new pair of reads could agree on a byte the card stored wrong; with the flag set and the same (s, p) no card
+@             read is made and the copy (read twice equal before that flush) is written again.  While the flag is set the
+@             copy is not refreshed.  Every other write of log_file_size is either the f_tell after a write, followed by
+@             log_verify_rounds (result 0 clears the flag, result 8 sets log_file_size back to log_good_size), or
+@             log_write_header (header flush of a new file: good size 0, created after the new-file branch of
+@             log_session_once cleared the flag), so with the flag set this routine meets the copy's (s, p) or p = 0.
+@             V1i-1f m2: should the flag still meet another (s, p), the flag is cleared and the card is read twice, so a
+@             stale copy is never written and the new reads refresh it.  Flag value 2 (serial not read) is used as 1 here.
+@             The file is closed on every path after a good open.  No EEPROM access.
+@ -----------------------------------------------------------------------------
+FUNC log_read_prefix
+    push    {r4, r5, r6, r7, lr}
+    sub     sp, sp, #20                     @ [sp, #0..15] piece buffer, [sp, #16] piece length
+    ldr     r0, =log_prefix_len
+    movs    r1, #0
+    strh    r1, [r0]                        @ no prefix until both reads agree
+    ldr     r0, =log_file_size
+    ldr     r5, [r0]                        @ r5 = log_file_size
+    ubfx    r4, r5, #0, #9                  @ r4 = p = size AND 0x1FF
+    subs    r5, r5, r4                      @ r5 = s = size - p (sector boundary)
+    movs    r0, #0
+    cmp     r4, #0
+    beq     .Llrp_exit                      @ p = 0: nothing to read, r0 = 0
+    @ V1i-1e: after a rollback on this same (s, p) the copy is written without a card read
+    ldr     r0, =log_prefix_dirty
+    ldrb    r0, [r0]
+    cbz     r0, .Llrp_read                  @ flag clear: read the card twice
+    ldr     r0, =log_prefix_cnt
+    ldrh    r0, [r0]
+    cmp     r0, r4
+    bne     .Llrp_stale                     @ another p: the copy is stale
+    ldr     r0, =log_prefix_sec
+    ldr     r0, [r0]
+    cmp     r0, r5
+    beq     .Llrp_good                      @ same s and p: log_prefix_len = p from the copy, r0 = 0
+.Llrp_stale:                                @ V1i-1f m2: flag set with another (s, p): the flag ends, the card is read
+    movs    r0, #0
+    ldr     r1, =log_prefix_dirty
+    strb    r0, [r1]                        @ log_prefix_dirty = 0, so the reads below refresh the copy
+.Llrp_read:
+    movs    r7, #0                          @ r7 = read number (0 = read 1, 1 = read 2)
+.Llrp_open:
+    movs    r2, #FA_READ
+    ldr     r0, =log_name_ptr
+    ldr     r1, [r0]
+    ldr     r0, =log_fil
+    bl      fat_f_open
+    cmp     r0, #0
+    bne     .Llrp_fail_open                 @ not opened: nothing to close
+    movs    r1, r5
+    ldr     r0, =log_fil
+    bl      fat_f_lseek                     @ to s, a sector boundary
+    cmp     r0, #0
+    bne     .Llrp_fail
+    cmp     r7, #0
+    bne     .Llrp_second
+    @ read 1: p bytes into log_verify_buf
+    ldr     r3, =log_read_count
+    movs    r2, r4
+    ldr     r1, =log_verify_buf
+    ldr     r0, =log_fil
+    bl      fat_f_read
+    cmp     r0, #0
+    bne     .Llrp_fail
+    ldr     r0, =log_read_count
+    ldr     r0, [r0]
+    cmp     r0, r4
+    bne     .Llrp_fail                      @ short read
+    ldr     r0, =log_fil
+    bl      fat_f_close
+    cmp     r0, #0
+    bne     .Llrp_fail_open                 @ the close already ran
+    movs    r7, #1
+    b       .Llrp_open                      @ read 2 with a new open
+    @ read 2: 16-byte pieces at offset r6, each compared with log_verify_buf + r6
+.Llrp_second:
+    movs    r6, #0
+.Llrp_piece:
+    subs    r2, r4, r6                      @ bytes left (> 0)
+    cmp     r2, #16
+    bls     .Llrp_len
+    movs    r2, #16
+.Llrp_len:
+    str     r2, [sp, #16]                   @ piece length, kept across the call
+    ldr     r3, =log_read_count
+    mov     r1, sp
+    ldr     r0, =log_fil
+    bl      fat_f_read
+    cmp     r0, #0
+    bne     .Llrp_fail
+    ldr     r2, [sp, #16]
+    ldr     r0, =log_read_count
+    ldr     r0, [r0]
+    cmp     r0, r2
+    bne     .Llrp_fail                      @ short read
+    ldr     r1, =log_verify_buf
+    adds    r1, r1, r6                      @ r1 = read 1 bytes of this piece
+    mov     r12, sp                         @ r12 = read 2 bytes of this piece
+    movs    r3, #0
+.Llrp_cmp:
+    cmp     r3, r2
+    bhs     .Llrp_next
+    ldrb    r0, [r12, r3]
+    ldrb    r7, [r1, r3]                    @ r7 is free in read 2 (always 1 here)
+    cmp     r0, r7
+    bne     .Llrp_fail                      @ the two reads differ
+    adds    r3, r3, #1
+    b       .Llrp_cmp
+.Llrp_next:
+    adds    r6, r6, r2
+    cmp     r6, r4
+    blo     .Llrp_piece
+    ldr     r0, =log_fil
+    bl      fat_f_close
+    cmp     r0, #0
+    bne     .Llrp_fail_open                 @ the close already ran
+    @ both reads equal: keep read 1 as the copy (log_prefix_dirty is 0 on this path: set, it either took .Llrp_good
+    @ or was cleared at .Llrp_stale)
+    ldr     r1, =log_verify_buf             @ read 1
+    ldr     r2, =log_prefix_good
+    movs    r3, #0
+.Llrp_copy:                                 @ p >= 1 bytes, one at a time
+    ldrb    r0, [r1, r3]
+    strb    r0, [r2, r3]
+    adds    r3, r3, #1
+    cmp     r3, r4
+    blo     .Llrp_copy
+    ldr     r0, =log_prefix_sec
+    str     r5, [r0]                        @ log_prefix_sec = s
+    ldr     r0, =log_prefix_cnt
+    strh    r4, [r0]                        @ log_prefix_cnt = p
+.Llrp_good:
+    ldr     r0, =log_prefix_len
+    strh    r4, [r0]                        @ log_prefix_len = p
+    movs    r0, #0
+    b       .Llrp_exit
+.Llrp_fail:
+    ldr     r0, =log_fil
+    bl      fat_f_close                     @ close on every path after a good open
+.Llrp_fail_open:
+    movs    r0, #5
+.Llrp_exit:
+    add     sp, sp, #20
+    pop     {r4, r5, r6, r7, pc}
+ENDFUNC log_read_prefix
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_write_prefix - start a flush: empty log_buf and write the prefix read by log_read_prefix
+@ Replaces  : - (new, V1i-1 step d, OF-79); called by log_flush_records in place of v2.05's log_buf_len = 0
+@             (0x0801D8FE..0x0801D906), by log_session_once before log_write_minmax_rows on each closing try and by
+@             log_repair_prefix (V1i-1f)
+@ In        : -  (log_fil open and seeked to log_file_size - log_prefix_len by log_open_and_seek; a new file: p = 0)
+@ Out       : r0 = 0 ok (also when there is no prefix), 1 the write failed (log_write_bytes)
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved: r4 pushed with lr, popped on the one exit)
+@ Context   : main only
+@ RAM       : reads log_prefix_len (p) and log_prefix_good[0 .. p); writes log_buf_len (= 0, then p), log_buf[0 .. p),
+@             log_prefix_len (= 0);
+@             log_write_bytes also adds p to log_bytes_total 0x20007EE4 (the prefix is counted a second time;
+@             log_bytes_total has no reader)
+@ Calls     : log_write_bytes
+@ Note      : touches no row counter (log_row_no, log_row_no_start, log_pending, log_blocks), so a failure here returns at
+@             once without the row-failure path of log_flush_records (which sets log_row_no = log_row_no_start).  The
+@             prefix goes to log_buf and the file through the same routine as every row, so log_verify_file and
+@             log_rewrite_flush cover it.  V1i-1e: the bytes come from log_prefix_good, not log_verify_buf: after
+@             a normal log_read_prefix the two hold the same p bytes (read 1 copied), and after a rollback (log_prefix_dirty)
+@             only log_prefix_good holds the prefix of the last good flush, because log_read_prefix made no card read.
+@ -----------------------------------------------------------------------------
+FUNC log_write_prefix
+    push    {r4, lr}
+    movs    r0, #0
+    ldr     r1, =log_buf_len
+    strh    r0, [r1]                        @ log_buf_len = 0 (v2.05 0x0801D900..0x0801D906)
+    ldr     r4, =log_prefix_len
+    ldrh    r1, [r4]
+    cmp     r1, #0
+    beq     .Llwp_done                      @ no prefix: r0 = 0
+    ldr     r0, =log_prefix_good            @ the copy log_read_prefix set up (read twice equal)
+    bl      log_write_bytes                 @ r0 = 0 / 1
+    movs    r1, #0
+    strh    r1, [r4]                        @ log_prefix_len = 0 (written or failed: the next session or try reads it again)
+.Llwp_done:
+    pop     {r4, pc}
+ENDFUNC log_write_prefix
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_volume_serial - volume serial number of the mounted card, from its boot sector
+@ Replaces  : - (new, V1i-1f, OF-79); called by log_verify_rounds (rollback that sets log_prefix_dirty) and by
+@             log_repair_prefix
+@ In        : -  (fat_fs_obj = ff16_fatfs, the work area of drive 0)
+@ Out       : r0 = 0 read, r1 = the serial; r0 = 1 not read (the volume is not mounted: fs_type 0, or the sector read
+@             failed), r1 not set
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved: r4 pushed with lr, popped on each exit)
+@ Context   : main only; inside a card session, after a FatFs call that mounted the volume
+@ RAM       : reads fat_fs_obj fs_type (+0, FS_FS_TYPE) and volbase (+36, FS_VOLBASE); fat_fs_obj win[] (+60) / winsect
+@             (+32) take the boot sector (ff16_move_window, which first writes a modified window back)
+@ Calls     : ff16_move_window, ff16_ld_32
+@ Note      : FatFs keeps no serial in its FATFS (ff16x.inc FS_* offsets: none holds it), so the boot sector is read
+@             again at volbase, the sector mount_volume took it from (fs->volbase = bsect, ff16_file.s:362 FAT, :519
+@             exFAT), through the same move_window check_fs uses at mount (ff16_file.s check_fs).  The serial's offset
+@             depends on the type, as ff16_mkfs.s writes it: exFAT BPB_VolIDEx 100 (ff16_mkfs.s:846-847), FAT32
+@             BS_VolID32 67 (ff16_mkfs.s:1173), FAT12 / FAT16 BS_VolID 39 (ff16_mkfs.s:1190).  ff16_ld_32 loads at any
+@             alignment.
+@ -----------------------------------------------------------------------------
+FUNC log_volume_serial
+    push    {r4, lr}
+    ldr     r4, =fat_fs_obj
+    ldrb    r0, [r4, #FS_FS_TYPE]
+    cbz     r0, .Llvs_fail                  @ not mounted: volbase not valid
+    mov     r0, r4
+    ldr     r1, [r4, #FS_VOLBASE]
+    bl      ff16_move_window                @ boot sector into fs->win
+    cbnz    r0, .Llvs_fail                  @ FR_DISK_ERR
+    ldrb    r1, [r4, #FS_FS_TYPE]
+    movs    r0, #BPB_VolIDEx                @ exFAT: 100
+    cmp     r1, #FS_EXFAT
+    beq     .Llvs_load
+    movs    r0, #BS_VolID32                 @ FAT32: 67
+    cmp     r1, #FS_FAT32
+    beq     .Llvs_load
+    movs    r0, #BS_VolID                   @ FAT12 / FAT16: 39
+.Llvs_load:
+    adds    r0, r0, r4
+    adds    r0, r0, #FS_WIN                 @ r0 = fs->win + offset
+    bl      ff16_ld_32                      @ r0 = serial (clobbers r1, r2)
+    movs    r1, r0
+    movs    r0, #0
+    pop     {r4, pc}
+.Llvs_fail:
+    movs    r0, #1
+    pop     {r4, pc}
+ENDFUNC log_volume_serial
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_repair_prefix - write the prefix copy back into the old file after a rollback left it unverified
+@ Replaces  : - (new, V1i-1f, OF-79); called by log_session_once: new-file branch (before log_select_file) and closing
+@             give-up (20 failed tries), both only with log_prefix_dirty != 0
+@ In        : -  (inside a card session: card up, f_mount done; log_fil closed; log_name_ptr = the old file,
+@             log_file_size = its s + p as the rollback set it, log_prefix_good / _sec / _cnt / _vsn the copy)
+@ Out       : r0 = 0 the copy was written at s and read back equal (log_verify_rounds 0: log_prefix_dirty = 0);
+@             9 nothing written (flag 2, (s, p) not the copy's, f_stat failed, serial not read or not log_prefix_vsn,
+@             the file shorter than s + p, open / seek failed) or written but not read back equal: log_error_code
+@             0x2000801B = 9 (SdE09) and ui_refresh_request 0x20008062 = 1, as log_write_step sets a code (0x0801D190)
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved: r4-r6 pushed with lr, popped on the one exit)
+@ Context   : main only; inside a card session (log_session_once)
+@ RAM       : log_save_flush_state (log_good_size = log_file_size, counters saved); log_finfo (f_stat); fat_fs_obj
+@             window (log_volume_serial); log_prefix_len (= p, back to 0 by log_write_prefix or on a failure);
+@             log_fresult, log_flush_failed, log_flush_start (log_open_and_seek); log_buf_len / log_buf (log_write_prefix);
+@             log_file_size (= f_tell = s + p); log_verify_rounds' RAM (log_prefix_dirty 0 on success; on 8 the counters
+@             saved here, log_file_size = s + p, the flag set again with log_prefix_vsn); on 9 log_error_code,
+@             ui_refresh_request
+@ Calls     : log_save_flush_state, fat_f_stat, log_volume_serial, log_open_and_seek, log_write_prefix, fat_f_close,
+@             fat_f_tell, log_verify_rounds
+@ Note      : the card identity check (design V1i-1f revised, critique M1): the open is by name only, so a swapped
+@             or edited card with a file of the same name would get p bytes at s.  The copy is written only when the
+@             mounted card's serial equals log_prefix_vsn (saved at the rollback that set the flag), and the file is at
+@             least s + p long (f_stat size, 64-bit), so the seek never goes past its end (ff16 f_lseek in write mode
+@             would extend the file).  log_open_and_seek seeks to log_file_size - log_prefix_len = s, log_write_prefix
+@             writes log_prefix_good[0 .. p), then the file is closed and read back as after every write
+@             (log_verify_rounds, up to 2 rewrite rounds).  No card read of the prefix sector before the write.
+@             The serial check uses r1 of log_volume_serial; r4 = p, r5 = s across the calls, r6 unused (pushed for an
+@             8-byte aligned stack).
+@             SdE09 can be replaced by a later code: log_write_step's final failure (0x0801D190, codes 1..8) and low
+@             battery (0x0801D318, 100) write log_error_code without a check; battery.s:194-196 skips its own message
+@             while a code is set; a short key (keys.s:752-754) clears it.
+@ -----------------------------------------------------------------------------
+FUNC log_repair_prefix
+    push    {r4, r5, r6, lr}
+    ldr     r0, =log_file_size
+    ldr     r0, [r0]
+    bl      log_save_flush_state            @ good size = s + p; counters saved (a failed read back restores them)
+    ldr     r0, =log_file_size
+    ldr     r5, [r0]
+    ubfx    r4, r5, #0, #9                  @ r4 = p = size AND 0x1FF
+    subs    r5, r5, r4                      @ r5 = s
+    ldr     r0, =log_prefix_dirty
+    ldrb    r0, [r0]
+    cmp     r0, #1
+    bne     .Llrr_fail                      @ 0: nothing to repair; 2: the serial of the copy's card is not known
+    cmp     r4, #0
+    beq     .Llrr_fail                      @ no prefix
+    ldr     r0, =log_prefix_cnt
+    ldrh    r0, [r0]
+    cmp     r0, r4
+    bne     .Llrr_fail                      @ the copy is of another p
+    ldr     r0, =log_prefix_sec
+    ldr     r0, [r0]
+    cmp     r0, r5
+    bne     .Llrr_fail                      @ the copy is of another sector
+    ldr     r0, =log_name_ptr
+    ldr     r0, [r0]
+    ldr     r1, =log_finfo
+    bl      fat_f_stat                      @ mounts the volume; fsize of the file on this card
+    cmp     r0, #0
+    bne     .Llrr_fail                      @ no such file (or a FatFs error)
+    bl      log_volume_serial
+    cmp     r0, #0
+    bne     .Llrr_fail                      @ serial not read
+    ldr     r0, =log_prefix_vsn
+    ldr     r0, [r0]
+    cmp     r0, r1
+    bne     .Llrr_fail                      @ another card
+    ldr     r1, =log_finfo
+    ldr     r0, [r1, #FNO_FSIZE + 4]        @ fsize bits 63..32
+    cbnz    r0, .Llrr_size_ok               @ >= 4 GiB: longer than s + p
+    ldr     r0, [r1, #FNO_FSIZE]            @ fsize bits 31..0
+    adds    r2, r5, r4                      @ s + p
+    cmp     r0, r2
+    blo     .Llrr_fail                      @ the file is shorter than s + p: no seek, no write
+.Llrr_size_ok:
+    ldr     r0, =log_prefix_len
+    strh    r4, [r0]                        @ log_prefix_len = p: the seek goes to s, log_write_prefix writes the copy
+    movs    r0, #0x14
+    bl      log_open_and_seek               @ r0 = 0, 4 open failed, 5 seek failed
+    cmp     r0, #0
+    bne     .Llrr_close_fail
+    bl      log_write_prefix                @ log_buf = log_prefix_good[0 .. p), written at s; log_prefix_len = 0
+    cmp     r0, #0
+    bne     .Llrr_close_fail
+    ldr     r0, =log_fil
+    bl      fat_f_close
+    ldr     r0, =log_fil
+    bl      fat_f_tell
+    ldr     r1, =log_file_size
+    str     r0, [r1]                        @ log_file_size = s + p
+    bl      log_verify_rounds               @ r0 = 0 read back equal (flag cleared), 8 not
+    cmp     r0, #0
+    beq     .Llrr_ret                       @ repaired, r0 = 0
+    b       .Llrr_fail
+.Llrr_close_fail:
+    ldr     r0, =log_fil
+    bl      fat_f_close                     @ closes after a failed seek or write; after a failed f_open the FIL is
+                                            @ cleared (ff16_file.s:999) and this close only returns an error
+.Llrr_fail:
+    movs    r0, #0
+    ldr     r1, =log_prefix_len
+    strh    r0, [r1]                        @ no prefix stays pending for the next write (a new file has p = 0)
+    movs    r0, #9
+    ldr     r1, =log_error_code
+    strb    r0, [r1]                        @ SdE09
+    movs    r0, #1
+    ldr     r1, =ui_refresh_request
+    strb    r0, [r1]
+    movs    r0, #9
+.Llrr_ret:
+    pop     {r4, r5, r6, pc}
+ENDFUNC log_repair_prefix
+    .ltorg
+
+@ -----------------------------------------------------------------------------
 @ log_force_new_file - make the next session start a new file with a derived name
 @ Replaces  : 0x0801D51A FUN_0801D51A (v2.05), called by log_write_step
 @ In        : -
@@ -689,6 +1208,11 @@ ENDFUNC log_open_and_seek
 @ Context   : main only
 @ RAM       : writes log_write_request, log_new_file; increments log_file_seq
 @ Spec      : v2.05 listing 0x0801D51A..0x0801D539
+@ Note      : V1i-1f (OF-79): the prefix copy and its rollback flag (log_prefix_good / _sec / _cnt / _dirty) are kept
+@             here: the next session takes the new-file branch, which writes the copy back into the old file when the
+@             flag is set (log_repair_prefix) and then clears log_prefix_dirty and log_prefix_cnt before log_select_file,
+@             so the new file's first flush has no prefix (p = 0).  log_name_ptr and log_file_size still name the old
+@             file until log_select_file runs.
 @ -----------------------------------------------------------------------------
 FUNC log_force_new_file
     movs    r0, #1                          @ 0801D51A r0 = 1
@@ -1191,22 +1715,31 @@ ENDFUNC log_build_dated_name
 @ log_flush_records - write the CSV header (first flush) or the pending rows
 @ Replaces  : 0x0801D8FC FUN_0801D8FC (v2.05), called by log_session_once
 @ In        : -
-@ Out       : r0 = 0 ok, else the error of log_write_header / log_write_row (1)
-@ Clobbers  : r0-r3, flags (v2.05 regeffects.txt; r4-r11 preserved)
+@ Out       : r0 = 0 ok, else the error of log_write_prefix / log_write_header / log_write_row (1)
+@ Clobbers  : r0-r3, r12, flags (r4-r11 preserved; r12 since log_write_prefix, AAPCS)
 @ Context   : main only
-@ RAM       : reads/writes log_buf_len, log_row_no, log_row_no_start, log_pending, log_blocks, log_flush_failed, log_header_due
+@ RAM       : reads/writes log_buf_len, log_row_no, log_row_no_start, log_pending, log_blocks, log_flush_failed, log_header_due;
+@             log_prefix_len, log_prefix_good (port RAM) through log_write_prefix
+@ Calls     : log_write_prefix, log_write_header, log_write_row, log_track_extremes
 @ Spec      : v2.05 listing 0x0801D8FC..0x0801D9A5
-@ Note      : with log_header_due set only the header is written.  Otherwise the rows of ring slots 0..log_pending-1 are written
+@ Note      : the flush starts with log_write_prefix (V1i-1, OF-79): log_buf_len = 0 as v2.05, then the prefix of the file's
+@             last sector, so log_buf and the file hold the same bytes from the sector boundary log_flush_start.  A failed
+@             prefix write returns 1 at once (log_row_no, log_pending, log_flush_failed untouched).
+@             With log_header_due set only the header is written (a header flush always has p = 0: log_file_size is 0 then).
+@             Otherwise the rows of ring slots 0..log_pending-1 are written
 @             in order, each followed by the min/max bookkeeping; a failing row restores log_row_no and sets log_flush_failed.
-@             A flush of a whole ring (pending = 60) counts one more block.  log_pending is cleared at the end.
+@             A flush of a whole ring (pending = 60) counts one more block.  log_pending is cleared at the end; when the read
+@             back fails in every round, log_verify_rounds restores log_pending, log_row_no and log_blocks.
 @ -----------------------------------------------------------------------------
 FUNC log_flush_records
     push    {r3, r4, r5, lr}                @ 0801D8FC push {r3, r4, r5, lr}
     @ r5 = result; the byte count of the buffer starts at 0
     movs    r5, #0                          @ 0801D8FE r5 = 0
-    movs    r0, #0                          @ 0801D900 r0 = 0
-    ldr.w   r1, =log_buf_len                @ 0801D902 r1 = &log_buf_len
-    strh    r0, [r1]                        @ 0801D906 u16 [log_buf_len] = r0
+    @ V1i-1 step d: v2.05 0x0801D900..0x0801D906 only set log_buf_len = 0; log_write_prefix does that and then writes the
+    @ prefix of an existing file (log_read_prefix); its failure returns 1 at once, no row counter touched
+    bl      log_write_prefix
+    cmp     r0, #0
+    bne     .Llog_flush_records_D9A4        @ r0 = 1
     @ header due: write the header
     ldr     r0, =log_header_due             @ 0801D908 r0 = &log_header_due
     ldrb    r0, [r0]                        @ 0801D90A r0 = u8 [log_header_due]
@@ -1284,7 +1817,7 @@ FUNC log_flush_records
 .Llog_flush_records_D9A0:               @ v2.05 0x0801D9A0, reached from 0x0801D91A
     movs    r0, r5                          @ 0801D9A0 r0 = r5
     uxtb    r0, r0                          @ 0801D9A2 r0 = u8(r0)
-.Llog_flush_records_D9A4:               @ v2.05 0x0801D9A4, reached from 0x0801D920, 0x0801D972
+.Llog_flush_records_D9A4:               @ v2.05 0x0801D9A4, reached from 0x0801D920, 0x0801D972; V1i-1 also a failed log_write_prefix
     pop     {r1, r4, r5, pc}                @ 0801D9A4 pop {r1, r4, r5, pc}
 ENDFUNC log_flush_records
     .ltorg
@@ -1589,14 +2122,19 @@ ENDFUNC log_take_min_main
 
 @ -----------------------------------------------------------------------------
 @ log_write_bytes - append r1 bytes at r0 to the log buffer and write them to the log file
-@ Replaces  : 0x0801F604 FUN_0801F604 (v2.05), called by log_write_csv_token and the date and time writers
+@ Replaces  : 0x0801F604 FUN_0801F604 (v2.05), called by log_write_csv_token, the date and time writers and log_write_prefix
 @ In        : r0 = pointer to the bytes, r1 = byte count (u16)
 @ Out       : r0 = 0 written, 1 f_write failed or wrote fewer bytes
-@ Clobbers  : r0-r3, flags (v2.05 regeffects.txt; r4-r11 preserved)
+@ Clobbers  : r0-r3, r12, flags (r4-r11 preserved; r12 by fat_f_write -> ff16_f_write, ff16/ff16_file.s header
+@             "Clobbers : r1-r3, r12, flags")
 @ Context   : main only
 @ RAM       : appends to log_buf and log_buf_len; reads/writes log_write_count, log_bytes_total, log_fresult
 @ Spec      : v2.05 listing 0x0801F604..0x0801F68F
-@ Note      : log_buf keeps the whole flush so that log_verify_file can compare it with the file afterwards.
+@ Note      : log_buf keeps the whole flush so that log_verify_file can compare it with the file afterwards and
+@             log_rewrite_flush can write it again.  V1i-1 (OF-79): the copy counter r6 is 16 bits (uxth at 0x0801F616 and
+@             0x0801F622, v2.05 uxtb): v2.05's 8-bit counter wrapped at 256 and never ended for a count above 255; every
+@             v2.05 caller passes at most 11 bytes, the prefix of log_write_prefix up to 511.  No bound check against the
+@             10000 bytes of log_buf: one fill is at most 8560 + 511 bytes (design V1i-1b / revised 3).
 @ -----------------------------------------------------------------------------
 FUNC log_write_bytes
     push.w  {r4, r5, r6, r7, r8, lr}        @ 0801F604 push {r4, r5, r6, r7, r8, lr}
@@ -1609,13 +2147,13 @@ FUNC log_write_bytes
     @ copy the bytes into log_buf
 .Llog_write_bytes_F614:                 @ v2.05 0x0801F614, reached from 0x0801F644
     movs    r0, r6                          @ 0801F614 r0 = r6
-    uxtb    r0, r0                          @ 0801F616 r0 = u8(r0)
+    uxth    r0, r0                          @ 0801F616 r0 = u16(r0) (V1i-1 step i; v2.05 uxtb)
     movs    r1, r5                          @ 0801F618 r1 = r5
     uxth    r0, r0                          @ 0801F61A r0 = u16(r0)
     uxth    r1, r1                          @ 0801F61C r1 = u16(r1)
     cmp     r0, r1                          @ 0801F61E compare r0 with r1
     bhs     .Llog_write_bytes_F646          @ 0801F620 if (r0 >=u r1) goto 0x801F646
-    uxtb    r6, r6                          @ 0801F622 r6 = u8(r6)
+    uxth    r6, r6                          @ 0801F622 r6 = u16(r6) (V1i-1 step i; v2.05 uxtb)
     ldrb.w  r0, [r8, r6]                    @ 0801F624 r0 = u8 [r8+r6]
     ldr.w   r1, =log_buf                    @ 0801F628 r1 = &log_buf
     ldr.w   r2, =log_buf_len                @ 0801F62C r2 = &log_buf_len
@@ -1667,16 +2205,23 @@ ENDFUNC log_write_bytes
 
 @ -----------------------------------------------------------------------------
 @ log_verify_file - read the log file back and compare it with the bytes of the last flush
-@ Replaces  : 0x0801F6B4 FUN_0801F6B4 (v2.05), called by log_session_once
+@ Replaces  : 0x0801F6B4 FUN_0801F6B4 (v2.05), called by log_verify_rounds (v2.05: log_session_once)
 @ In        : -
-@ Out       : r0 = 0 identical, 8 open/seek/read failed or a byte differs
+@ Out       : r0 = 0 identical, 8 open/seek/read failed, a short read, or a byte differs (8 is kept once set)
 @ Clobbers  : r0-r3, r12, flags (v2.05 regeffects.txt; r4-r11 preserved)
 @ Context   : main only
 @ RAM       : reads log_name_ptr, log_flush_start, log_buf_len, log_buf; uses log_verify_buf, log_read_count; writes log_fresult
+@ Calls     : fat_f_open, fat_f_lseek, fat_f_read, fat_f_close
 @ Spec      : v2.05 listing 0x0801F6B4..0x0801F7A7
 @ Note      : the file is reopened read-only (mode 1), seeked to log_flush_start and read in blocks of 0x200 bytes into
 @             log_verify_buf; each block is compared with log_buf + offset.  The file is closed on every path.  This pass is the
 @             protection against a silent write error of the card (the SDIO driver does not report a failed block transfer).
+@             v2.05 defect (OF-79): a differing byte set r4 = 8 (0x0801F778) and branched to 0x0801F782, which, r4 being
+@             non-zero, read the next block without advancing r8; that block's good read cleared r4 (0x0801F74A), and after
+@             the last block a read of 0 bytes cleared it again, so the routine returned 0 for every difference and only an
+@             open / seek / read failure or a short read gave 8.  Fixed (V1i-1): a differing byte branches to F794 (r4 = 8,
+@             close, return 8); the three v2.05 instructions 0x0801F778..0x0801F77C are one b, the rest is unchanged.
+@             The flush starts on a sector boundary (log_open_and_seek), so the compare covers the prefix too.
 @ -----------------------------------------------------------------------------
 FUNC log_verify_file
     push.w  {r4, r5, r6, r7, r8, lr}        @ 0801F6B4 push {r4, r5, r6, r7, r8, lr}
@@ -1761,13 +2306,13 @@ FUNC log_verify_file
     ldrb    r1, [r1, r5]                    @ 0801F772 r1 = u8 [log_verify_buf+r5]
     cmp     r0, r1                          @ 0801F774 compare r0 with r1
     beq     .Llog_verify_file_F77E          @ 0801F776 if (r0 == r1) goto 0x801F77E
-    movs    r0, #8                          @ 0801F778 r0 = 8
-    movs    r4, r0                          @ 0801F77A r4 = r0
-    b       .Llog_verify_file_F782          @ 0801F77C goto 0x801F782
+    @ a differing byte: return 8 at once (V1i-1, OF-79; v2.05 0x0801F778..0x0801F77C set r4 = 8 and went to F782,
+    @ where the next good block cleared it again)
+    b       .Llog_verify_file_F794
 .Llog_verify_file_F77E:                 @ v2.05 0x0801F77E, reached from 0x0801F776
     adds    r5, r5, #1                      @ 0801F77E r5 = r5 + 1
     b       .Llog_verify_file_F750          @ 0801F780 goto 0x801F750
-.Llog_verify_file_F782:                 @ v2.05 0x0801F782, reached from 0x0801F75A, 0x0801F77C
+.Llog_verify_file_F782:                 @ v2.05 0x0801F782, reached from 0x0801F75A (0x0801F77C now goes to F794; r4 is 0 here)
     uxtb    r4, r4                          @ 0801F782 r4 = u8(r4)
     cmp     r4, #0                          @ 0801F784 compare r4 with 0
     bne     .Llog_verify_file_F704          @ 0801F786 if (r4 != 0) goto 0x801F704
@@ -1777,7 +2322,7 @@ FUNC log_verify_file
     beq     .Llog_verify_file_F798          @ 0801F78C if (r6 == 0) goto 0x801F798
     adds.w  r8, r7, r8                      @ 0801F78E r8 = r7 + r8
     b       .Llog_verify_file_F704          @ 0801F792 goto 0x801F704
-.Llog_verify_file_F794:                 @ v2.05 0x0801F794, reached from 0x0801F73A, 0x0801F746
+.Llog_verify_file_F794:                 @ v2.05 0x0801F794, reached from 0x0801F73A, 0x0801F746, the byte compare (V1i-1)
     movs    r0, #8                          @ 0801F794 r0 = 8
     movs    r4, r0                          @ 0801F796 r4 = r0
     @ close the file; r0 = result
@@ -1788,6 +2333,166 @@ FUNC log_verify_file
     uxtb    r0, r0                          @ 0801F7A2 r0 = u8(r0)
     pop.w   {r4, r5, r6, r7, r8, pc}        @ 0801F7A4 pop {r4, r5, r6, r7, r8, pc}
 ENDFUNC log_verify_file
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_rewrite_flush - write the bytes of the last flush (log_buf) again at log_flush_start
+@ Replaces  : - (new, V1i-1, OF-79), called by log_verify_rounds after a failed read back
+@ In        : -
+@ Out       : r0 = 0 open, seek, write and close returned 0 and f_write took log_buf_len bytes, else 8
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved)
+@ Context   : main only; inside a card session
+@ RAM       : reads log_name_ptr, log_flush_start, log_buf, log_buf_len (all unchanged); writes log_write_count
+@ Calls     : fat_f_open, fat_f_lseek, fat_f_write, fat_f_close
+@ Note      : open mode 2 = FA_WRITE with log_name_ptr, as log_open_and_seek (does not truncate the file).  log_flush_start
+@             is the sector boundary s, so every byte written from s comes from log_buf (prefix included); a
+@             read-before-write of the last partial sector fills only bytes past the flush.  The close stamps the
+@             directory time from get_fattime (ff16_file.s:1525), the RTC source of log_set_file_time.  The file is
+@             closed on every path after a good open.  No EEPROM access.
+@ -----------------------------------------------------------------------------
+FUNC log_rewrite_flush
+    push    {r4, lr}
+    movs    r4, #8                          @ result preset 8
+    movs    r2, #FA_WRITE
+    ldr     r0, =log_name_ptr
+    ldr     r1, [r0]
+    ldr     r0, =log_fil
+    bl      fat_f_open
+    cmp     r0, #0
+    bne     .Llrf_ret                       @ not opened: nothing to close, r4 = 8
+    ldr     r0, =log_flush_start
+    ldr     r1, [r0]
+    ldr     r0, =log_fil
+    bl      fat_f_lseek
+    cmp     r0, #0
+    bne     .Llrf_close
+    ldr     r3, =log_write_count
+    ldr     r0, =log_buf_len
+    ldrh    r2, [r0]
+    ldr     r1, =log_buf
+    ldr     r0, =log_fil
+    bl      fat_f_write
+    cmp     r0, #0
+    bne     .Llrf_close
+    ldr     r0, =log_write_count
+    ldr     r0, [r0]
+    ldr     r1, =log_buf_len
+    ldrh    r1, [r1]
+    cmp     r0, r1
+    bne     .Llrf_close                     @ fewer bytes taken
+    movs    r4, #0                          @ written; the close decides
+.Llrf_close:
+    ldr     r0, =log_fil
+    bl      fat_f_close                     @ writes the buffered sector and the directory entry
+    cmp     r0, #0
+    beq     .Llrf_ret
+    movs    r4, #8                          @ the close failed
+.Llrf_ret:
+    movs    r0, r4
+    pop     {r4, pc}
+ENDFUNC log_rewrite_flush
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ log_verify_rounds - read the last write back; on a difference rewrite and read back up to 2 times, then roll back
+@ Replaces  : - (new, V1i-1 steps f / g, OF-79); called by log_session_once after the rows / header write (in place of
+@             v2.05's log_verify_file call and rollback 0x0801D260..0x0801D2A4), after each closing MIN / MAX try and by
+@             log_repair_prefix after its write (V1i-1f)
+@ In        : -  (the file closed, log_file_size = f_tell of the write, log_buf / log_buf_len / log_flush_start of the
+@             write, log_save_flush_state called before the write)
+@ Out       : r0 = 0 the file reads back equal to log_buf (first read back or one of the 2 rounds), 8 every round failed
+@             (rolled back)
+@ Clobbers  : r0-r3, r12, flags (AAPCS; r4-r11 preserved: r4 pushed with lr, popped on the one exit)
+@ Context   : main only; inside a card session
+@ RAM       : on 0 writes log_prefix_dirty (= 0).  On 8 writes log_file_size (= log_good_size), log_pending (=
+@             log_save_pending), log_row_no (= log_save_row_no), log_blocks (= log_save_blocks), log_flush_failed (= 1,
+@             as v2.05; no reader, byte 1 of log_root_path), and when log_prefix_cnt != 0 and
+@             (log_good_size AND ~0x1FF, log_good_size AND 0x1FF) = (log_prefix_sec, log_prefix_cnt): log_prefix_vsn
+@             (= the card's volume serial) with log_prefix_dirty = 1, or log_prefix_dirty = 2 when the serial could not
+@             be read (V1i-1f), and the fat_fs_obj window (boot sector); reads the port RAM saved by
+@             log_save_flush_state, log_prefix_cnt, log_prefix_sec
+@ Calls     : log_verify_file, log_rewrite_flush, log_volume_serial
+@ Note      : r4 counts the rounds (critique minor 2).  A round is log_rewrite_flush then log_verify_file; a non-zero
+@             log_rewrite_flush ends the round as failed without the read back.  A failed open / seek / read or a short
+@             read takes the same rounds: the bytes rewritten are those already meant for that place.  After the
+@             rollback the next attempt seeks to log_good_size and writes the same rows with the same numbers; nothing
+@             truncates the file, so its directory size can include unchecked bytes past log_good_size until the next
+@             write covers them.  log_header_due is left as it is (cleared by log_session_once only on 0).
+@             V1i-1e (OF-79): every failed round also rewrote bytes [s, s + p) of the prefix sector, so after the
+@             rollback they are unchecked on the card; when the copy log_prefix_good belongs to that same end of data,
+@             log_prefix_dirty = 1 makes the next log_read_prefix use the copy instead of the card.  A read back equal
+@             (result 0) clears the flag: the prefix just read back equal is on the card.
+@ -----------------------------------------------------------------------------
+FUNC log_verify_rounds
+    push    {r4, lr}
+    bl      log_verify_file
+    cmp     r0, #0
+    beq     .Llvr_good                      @ equal at the first read back
+    movs    r4, #0                          @ round counter
+.Llvr_round:
+    cmp     r4, #2
+    bhs     .Llvr_rollback                  @ both rounds failed
+    adds    r4, r4, #1
+    bl      log_rewrite_flush
+    cmp     r0, #0
+    bne     .Llvr_round                     @ rewrite failed: this round failed
+    bl      log_verify_file
+    cmp     r0, #0
+    bne     .Llvr_round
+.Llvr_good:                                 @ r0 = 0 (first read back or repaired): the flush, prefix included, read back equal
+    ldr     r1, =log_prefix_dirty
+    strb    r0, [r1]                        @ log_prefix_dirty = 0
+    b       .Llvr_ret
+.Llvr_rollback:
+    ldr     r0, =log_good_size
+    ldr     r0, [r0]
+    ldr     r1, =log_file_size
+    str     r0, [r1]                        @ back to the end of the good data (not log_flush_start = s)
+    ldr     r0, =log_save_pending
+    ldr     r0, [r0]
+    ldr     r1, =log_pending
+    str     r0, [r1]                        @ the rows are pending again
+    ldr     r0, =log_save_row_no
+    ldr     r0, [r0]
+    ldr     r1, =log_row_no
+    str     r0, [r1]                        @ their numbers are given again
+    ldr     r0, =log_save_blocks
+    ldr     r0, [r0]
+    ldr     r1, =log_blocks
+    str     r0, [r1]
+    movs    r0, #1
+    ldr     r1, =log_flush_failed
+    strb    r0, [r1]                        @ as v2.05 0x0801D27E
+    @ V1i-1e: the rounds rewrote the prefix [s, s + p) unchecked; flag it when the copy is of that same (s, p)
+    ldr     r0, =log_prefix_cnt
+    ldrh    r1, [r0]                        @ r1 = p of the copy
+    cbz     r1, .Llvr_fail                  @ no copy: nothing to flag
+    ldr     r0, =log_good_size
+    ldr     r0, [r0]
+    ubfx    r2, r0, #0, #9                  @ r2 = log_good_size AND 0x1FF
+    cmp     r2, r1
+    bne     .Llvr_fail                      @ another p
+    subs    r0, r0, r2                      @ r0 = log_good_size AND ~0x1FF
+    ldr     r2, =log_prefix_sec
+    ldr     r2, [r2]
+    cmp     r0, r2
+    bne     .Llvr_fail                      @ another sector
+    bl      log_volume_serial               @ V1i-1f: r0 = 0 and r1 = serial of the mounted card, 1 not read
+    cbnz    r0, .Llvr_no_vsn
+    ldr     r0, =log_prefix_vsn
+    str     r1, [r0]                        @ log_prefix_vsn = the card's serial
+    movs    r0, #1                          @ log_prefix_dirty = 1
+    b       .Llvr_flag
+.Llvr_no_vsn:
+    movs    r0, #2                          @ log_prefix_dirty = 2: the copy is used as with 1, no repair writes it
+.Llvr_flag:
+    ldr     r1, =log_prefix_dirty
+    strb    r0, [r1]
+.Llvr_fail:
+    movs    r0, #8
+.Llvr_ret:
+    pop     {r4, pc}
+ENDFUNC log_verify_rounds
     .ltorg
 
 @ -----------------------------------------------------------------------------

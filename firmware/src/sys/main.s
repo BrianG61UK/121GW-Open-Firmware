@@ -66,6 +66,10 @@ sys_nvic_cfg:
 @ Context  : main
 @ Spec     : DESIGN.md 3.2 step 5, 3.5 (loop table), 7.1 (window)
 @ Deviation: IMP-02 and IMP-06; NF-11 (blink drawing moved here)
+@ BM-1t    : build switch BLE_BAUD_PROBE = 1 only: bb_probe (ble/blewrite.s) between lcd_init and the power-on window
+@            (the module's baud read once per reset; a wake from auto power-off keeps the RAM and does not repeat it);
+@            BM-1n revised B2: then bw_boot (ble/blewrite.s): when 0:BLEW.RUN is on the card the write of key code
+@            0xB4 runs again without the link; no card or no marker: one card session and nothing else
 @ -----------------------------------------------------------------------------
 FUNC sys_main
     bl sys_system_init                      @ FUN_0801BE76 (0x08024B4E)
@@ -76,9 +80,15 @@ FUNC sys_main
     ldr r0, =lcd_contrast                   @ 0x20000237 (0x08024B5C)
     ldrb r0, [r0]
     bl lcd_init                             @ lcd_init(contrast, 1) (0x08024B62)
+    .if BLE_BAUD_PROBE
+    bl bb_probe                             @ BM-1t D1 (ble/blewrite.s): the BLE112's baud read from its flash once
+                                            @ after the reset, before Bluetooth can be switched on below; on MSI (the
+                                            @ run clock of sys_system_init)
+    bl bw_boot                              @ BM-1n B2: a write left unfinished (marker 0:BLEW.RUN) repeated
+    .endif
     bl sys_bootwin_begin                    @ power-on window (FUN_0800EA3A at 0x08024B66)
     .if BLE_AT_POWERUP
-    bl blcmd_ble_on                         @ development build: Bluetooth on as a long PEAK would switch it on
+    bl blcmd_ble_on                         @ every start: Bluetooth on as a long PEAK would switch it on (F-1.48)
     .else
     ldr r0, =sys_bt_note                    @ IMP-53: the start after an update over Bluetooth: Bluetooth on, so the
     ldrb r0, [r0]                           @ companion reconnects and confirms the update (bootloader DESIGN.md 6.5.1)
