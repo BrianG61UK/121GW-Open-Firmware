@@ -313,6 +313,44 @@ class MeterLink:
         except concurrent.futures.CancelledError as e:   # a BaseException: it would end the calling thread
             raise OSError('the write was cancelled (the connection went away)') from e
 
+    def read_own(self, uuid, timeout=WRITE_WAIT + 1.0):
+        """Read a characteristic of our module firmware's own service (OWN_SERVICE); RuntimeError when not connected or
+        the module has no such service, OSError when the read fails, TimeoutError after `timeout` seconds."""
+        return bytes(self._own_call(self._read_own(uuid), timeout))
+
+    def write_own(self, uuid, data, timeout=WRITE_WAIT + 1.0):
+        """Write a characteristic of our module's own service with response (the module answers an ATT error for a
+        value it refuses: OSError with bleak's text, which carries the error code)."""
+        self._own_call(self._write_own(uuid, bytes(data)), timeout)
+
+    def _own_call(self, coro, timeout):
+        if not self.stats.own_module:
+            coro.close()
+            raise RuntimeError('the module has no service of our module firmware')
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+        except concurrent.futures.CancelledError as e:
+            raise OSError('the request was cancelled (the connection went away)') from e
+
+    async def _read_own(self, uuid):
+        if self._client is None or self.state != 'connected':
+            raise RuntimeError('not connected to a meter')
+        try:
+            return await asyncio.wait_for(self._client.read_gatt_char(uuid), WRITE_WAIT)
+        except Exception as e:                        # noqa: BLE001 - one error type for the callers, as _send_one
+            raise OSError('read failed: %s: %s' % (type(e).__name__, e)) from e
+
+    async def _write_own(self, uuid, data):
+        if self._client is None or self.state != 'connected':
+            raise RuntimeError('not connected to a meter')
+        if self._wlock is None:
+            self._wlock = asyncio.Lock()
+        async with self._wlock:                       # not between two writes of the data characteristic
+            try:
+                await asyncio.wait_for(self._client.write_gatt_char(uuid, data, response=True), WRITE_WAIT)
+            except Exception as e:                    # noqa: BLE001
+                raise OSError('write failed: %s: %s' % (type(e).__name__, e)) from e
+
     # ------------------------------------------------------------------ link thread
     def _run(self):
         asyncio.set_event_loop(self._loop)

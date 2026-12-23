@@ -32,6 +32,8 @@ import struct
 
 STATUS, KEY_ECHO, CLOCK_ECHO, VERSION, BL_VERSION, BFT = 'status', 'key_echo', 'clock_echo', 'version', 'bl_version', 'bft'
 XDIAG = 'xdiag'
+FOLLOW = 'follow'                       # FB 01 FA: the answer to key code 0xBD (firmware F-1.51 built with
+FOLLOW_LEN = 3                          # BLE_BAUD_PROBE = 1, ble/commands.s ble_follow_frame)
 MCLOCK = 'mclock'
 MCLOCK_LEN = 20
 MCLOCK_NOMINAL_HZ = 4194304             # MSI range 6, the meter's run clock (firmware sys/msical.s)
@@ -172,6 +174,10 @@ class Reassembler:
             if len(b) < MCLOCK_LEN:
                 return 'wait'
             return (MCLOCK, MCLOCK_LEN) if _xor(b[:MCLOCK_LEN]) == 0 else None
+        if s == 0xFB:
+            if len(b) < FOLLOW_LEN:
+                return 'wait'
+            return (FOLLOW, FOLLOW_LEN) if b[1] == 0x01 and _xor(b[:FOLLOW_LEN]) == 0 else None
         if s == 0xF4:
             if len(b) < 5:
                 return 'wait'

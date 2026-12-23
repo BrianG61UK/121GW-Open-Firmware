@@ -96,7 +96,10 @@ def make_handler(app):
                 data = self.rfile.read(n)
                 if len(data) != n:
                     return self._json(400, {'error': 'the file did not arrive completely'})
-                return self._json(200, app.stage_file((q.get('kind') or [''])[0], (q.get('name') or [''])[0], data))
+                kind = (q.get('kind') or [''])[0]
+                if kind == 'module':                     # a module firmware file for the Module page (module_ops)
+                    return self._json(200, app.modpage.stage((q.get('name') or [''])[0], data))
+                return self._json(200, app.stage_file(kind, (q.get('name') or [''])[0], data))
             except (ValueError, TypeError, KeyError, RuntimeError, OSError) as e:
                 return self._json(400, {'error': str(e)})
 

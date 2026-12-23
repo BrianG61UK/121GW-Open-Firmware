@@ -18,7 +18,7 @@ import time
 import webbrowser
 from contextlib import contextmanager
 
-from . import card, clock, derived, diag, display, eventlog, frames, install, keys, paths, record, releases, report, transfer
+from . import card, clock, derived, diag, display, eventlog, frames, install, keys, module_ops, paths, record, releases, report, transfer
 from . import settings as meter_settings
 from .link import MeterLink
 from . import server
@@ -196,6 +196,8 @@ class Companion:
         self._xdiag_evt = threading.Event()
         self._mclock_frame = None
         self._mclock_evt = threading.Event()
+        self._follow_evt = threading.Event()              # FB 01 FA, the answer to key code 0xBD (module_ops)
+        self.modpage = module_ops.ModulePage(self)
         self.l2c = {'on': False}                         # link 2 of this connection (IMP-62): on, pace index, clean windows
         self._readz_probe = None                         # READZ support found by asking when the version is unknown
         self.xdiag = {'state': 'not read'}
@@ -237,6 +239,8 @@ class Companion:
         elif kind == frames.MCLOCK:
             self._mclock_frame = frame
             self._mclock_evt.set()
+        elif kind == frames.FOLLOW:
+            self._follow_evt.set()
         elif kind == frames.KEY_ECHO:
             self._key_echo = frame
             if frame == frames.VERSION_REQUEST:
@@ -272,6 +276,7 @@ class Companion:
         self._st_n, self._st_first, self._st_last = 0, None, None
         if state == 'connected':
             self.fw_kind, self.version, self.mode = 'unknown', None, 'unknown'
+            self.modpage.connection_new(self.link.device[0] if self.link.device else None)
             if self.update['state'] in ('none', 'available', 'done', 'error'):
                 self.update.update(state='none', later=False, message='')
             self._asked.set()
@@ -2030,6 +2035,7 @@ class Companion:
                 'trace_ui': TRACE_UI,
                 'card': dict(self.card_st, files=list(self.card_st['files']), locked_reason=self._lock_reason()),
                 'settings': dict(self.settings_st, locked_reason=self._lock_reason()),
+                'module_page': self.modpage.snapshot(),
                 'prefs': self.prefs()}
 
     def command(self, c):
@@ -2061,6 +2067,19 @@ class Companion:
         if 'update_later' in c:
             self.update['later'] = True
             return {'ok': True}
+        if 'module_read' in c:
+            return self.modpage.read()
+        if 'module_settings' in c:
+            m = c['module_settings']
+            if not isinstance(m, dict):
+                raise ValueError('module_settings needs power, speed and name')
+            return self.modpage.settings(m.get('power'), m.get('speed'), m.get('name'))
+        if 'module_backup' in c:
+            return self.modpage.backup(c.get('folder'))
+        if 'module_install' in c:
+            if c.get('confirm') != 'MODULE':
+                raise ValueError('type MODULE to confirm')
+            return self.modpage.install()
         if 'leave_ld' in c:
             try:
                 return self.leave_ld()
