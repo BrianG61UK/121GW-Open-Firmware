@@ -5,7 +5,7 @@ the restart wait (recorded; `come_back` says what the meter reports after its re
 import struct
 import unittest
 
-from meter121 import app as app_mod, releases, transfer
+from meter121 import app as app_mod, link, releases, transfer
 
 DATA = bytes(range(256)) * 40                          # 10240 bytes: 45 DATA packets
 N = -(-len(DATA) // transfer.MAX_PAYLOAD)
@@ -17,6 +17,7 @@ class Meter:
     refused, its answer lost (the meter stays)."""
 
     def __init__(self, app, stall_at=None, silent=False, lose_end=False, refuse_end=False):
+        self.stats = link.LinkStats()
         self.app, self.stall_at, self.silent, self.lose_end, self.refuse_end = app, stall_at, silent, lose_end, refuse_end
         self.ends, self.installed, self.restarted = 0, False, False
         self.rx_dropped = 0
@@ -53,17 +54,18 @@ class UpdateEnd(unittest.TestCase):
         releases.image = lambda tag: DATA
         self.addCleanup(lambda: (setattr(releases, 'bootloader_files', old[0]), setattr(releases, 'image', old[1])))
 
-    def make(self, bl, mode, come_back=None, **meter):
+    def make(self, bl, mode, come_back=None, version='F-1.37', **meter):
         """come_back: (mode, version, bl) the meter reports during the restart wait, or None (it does not come back)."""
         a = app_mod.Companion.__new__(app_mod.Companion)
         a.update = {'state': 'idle', 'fw': ('F-1.38', 'v1.3.8'), 'bl': ('B-1.17', 'bl-v1.1.7')}
         a._picks = {}
-        a.bl, a.version, a.mode, a.fw_kind, a.desk = bl, 'F-1.37', mode, 'fast', False
+        a.bl, a.version, a.mode, a.fw_kind, a.desk = bl, version, mode, 'fast', False
         a._sender = None
         a.events = []
         a.event = a.events.append
         a._wait_ld = lambda: None
-        a._enter_update_mode = lambda: setattr(a, 'mode', 'bootloader')
+        a.entered = []
+        a._enter_update_mode = lambda: (a.entered.append(True), setattr(a, 'mode', 'bootloader'))
         a.packed_fw = a.packed_bl = lambda: False
         a.waits = []
 
@@ -76,6 +78,18 @@ class UpdateEnd(unittest.TestCase):
         a._wait_restart = wait_restart
         a.link = self.meter = Meter(a, **meter)
         return a
+
+    # BM-2v: F-1.49 and newer install a release bootloader themselves over the open link (no update mode)
+    def test_f149_release_bootloader_goes_through_the_firmware(self):
+        a = self.make('B-1.18', 'firmware', come_back=('firmware', 'F-1.49', 'B-1.17'), version='F-1.49')
+        a._update_bootloader()
+        self.assertEqual(a.entered, [])
+        self.assertTrue(self.meter.installed)
+
+    def test_f148_release_bootloader_goes_through_update_mode(self):
+        a = self.make('B-1.16', 'firmware', come_back=('firmware', 'F-1.48', 'B-1.17'), version='F-1.48')
+        a._update_bootloader()
+        self.assertEqual(a.entered, [True])
 
     # C2: first install over page Ld (EEVblog's bootloader)
     def test_first_install_stall_at_data_is_an_error(self):

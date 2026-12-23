@@ -129,6 +129,49 @@ class Stats(unittest.TestCase):
         self.assertAlmostEqual(st['waited_s'], 0.3)
 
 
+class BootAhead(unittest.TestCase):
+    """Update mode with our module firmware (BM-2v3, 2026-12-23): BOOT_AHEAD_PACKETS DATA packets on the way, all sent
+    with the unconfirmed write; without it two, each sent with the confirmed one."""
+
+    def run_boot(self, ahead):
+        image = bytes(range(256)) * 10                     # 12 DATA packets
+        n = -(-len(image) // transfer.MAX_PAYLOAD)
+        s = transfer.BootSender(None, (lambda pkt: None) if ahead else None)
+        m = FakeReceiver(s)
+        held, seen = [], {'max': 0, 'ahead': 0, 'plain': 0}
+        give = m.answer
+
+        def hold(seq, status, nxt):
+            held.append((seq, status, nxt))
+            limit = transfer.BOOT_AHEAD_PACKETS if ahead else 2
+            seen['max'] = max(seen['max'], len(held))
+            if len(held) >= limit or seq >= n - 1:
+                while held:
+                    give(*held.pop(0))
+        m.answer = lambda seq, status, nxt: (hold(seq, status, nxt) if m._data else give(seq, status, nxt))
+        plain = m.send
+
+        def via(kind):
+            def f(pkt):
+                m._data = pkt[2] == transfer.T_DATA
+                if m._data:
+                    seen[kind] += 1
+                return plain(pkt)
+            return f
+        s.send, s.send_ahead = via('plain'), (via('ahead') if ahead else None)
+        s.run(image)
+        self.assertEqual(bytes(m.data), image)
+        return seen, n
+
+    def test_own_module_four_on_the_way_unconfirmed(self):
+        seen, n = self.run_boot(True)
+        self.assertEqual((seen['max'], seen['ahead'], seen['plain']), (transfer.BOOT_AHEAD_PACKETS, n, 0))
+
+    def test_other_modules_two_confirmed(self):
+        seen, n = self.run_boot(False)
+        self.assertEqual((seen['max'], seen['ahead'], seen['plain']), (2, 0, n))
+
+
 class EndAnswer(unittest.TestCase):
     """A missing END answer is NoEndAnswer (the caller leaves it to the meter's report after its restart); a missing answer
     to any other packet is a plain TransferError (critique C2 / C3, 2026-12-08)."""

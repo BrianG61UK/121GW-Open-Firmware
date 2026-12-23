@@ -27,6 +27,87 @@ class CardCase(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_pieces_asked_for_ahead(self):
+        """Our module firmware: the next piece is asked for early; lost answers are repaired."""
+        name, want = 'AHEAD.BIN', bytes(range(256)) * 9 + b'end'
+        self.meter.files[name] = (want, fat_date(2026, 12, 22), fat_time(12, 0, 0))
+        for lose in ((), (1,), (2,), (4, 5), (10,)):
+            with self.subTest(lose=lose):
+                client, n = make_client(self.meter), [0]
+                original = client.send
+
+                def send(pkt):
+                    if pkt[2] == card.T_CHUNK:
+                        n[0] += 1
+                        if n[0] in lose:
+                            self.meter.drop_next = 1
+                    original(pkt)
+                client.send, client.received = send, lambda: 1 << 20
+                got, reader = bytearray(), card.Card(client, ahead=True)
+                with mock.patch.object(card, 'AHEAD_WAIT', 0.05):
+                    reader.read_file(name, len(want), got.extend)
+                self.assertTrue(reader.ahead)                    # one loss does not make the rest slow
+                self.assertEqual(bytes(got), want)
+
+    def test_pieces_asked_for_at_the_first_bytes(self):
+        """A module that holds the request (MTU over 23): the next piece at the first byte; lost answers repaired."""
+        name, want = 'HELD.BIN', bytes(range(256)) * 9 + b'end'
+        self.meter.files[name] = (want, fat_date(2026, 12, 22), fat_time(12, 0, 0))
+        for lose in ((), (2,), (4, 5)):
+            with self.subTest(lose=lose):
+                client, n = make_client(self.meter), [0]
+                original = client.send
+
+                def send(pkt):
+                    if pkt[2] == card.T_CHUNK:
+                        n[0] += 1
+                        if n[0] in lose:
+                            self.meter.drop_next = 1
+                    original(pkt)
+                count = [0]
+
+                def received():
+                    count[0] += 1                        # one byte more at every look
+                    return count[0]
+                client.send, client.received = send, received
+                got, reader = bytearray(), card.Card(client, ahead=True, ahead_bytes=card.AHEAD_HELD)
+                with mock.patch.object(card, 'AHEAD_WAIT', 0.05):
+                    reader.read_file(name, len(want), got.extend)
+                self.assertEqual(bytes(got), want)
+                self.assertTrue(reader.ahead)
+
+    def test_no_early_requests_when_answers_keep_getting_lost(self):
+        want, client, n = bytes(range(256)) * 80, make_client(self.meter), [0]
+        self.meter.files['KEEP.BIN'] = (want, fat_date(2026, 12, 22), fat_time(12, 0, 0))
+        original = client.send
+
+        def send(pkt):
+            n[0] += pkt[2] == card.T_CHUNK
+            if pkt[2] == card.T_CHUNK and n[0] % 4 == 0:
+                self.meter.drop_next = 1
+            original(pkt)
+        client.send, client.received = send, lambda: 1 << 20
+        got, reader = bytearray(), card.Card(client, ahead=True)
+        with mock.patch.object(card, 'AHEAD_WAIT', 0.05):
+            for _ in range(6):
+                reader.read_file('KEEP.BIN', len(want), got.extend)
+        self.assertEqual((bytes(got), reader.ahead), (want * 6, False))
+
+    def test_lost_pieces_of_a_plain_download(self):
+        name, want = 'LOST.BIN', bytes(range(256)) * 4
+        self.meter.files[name] = (want, fat_date(2026, 12, 22), fat_time(12, 0, 0))
+        original, lost = self.card.c.send, []
+
+        def send(pkt):
+            if pkt[2] == card.T_CHUNK and len(lost) < 2:
+                lost.append(1)
+                self.meter.drop_next = 1
+            original(pkt)
+        self.card.c.send = send
+        got = bytearray()
+        self.card.read_file(name, len(want), got.extend)
+        self.assertEqual((bytes(got), len(lost)), (want, 2))
+
     def count(self, rtype):
         return sum(1 for t, _ in self.meter.sent if t == rtype)
 
@@ -195,6 +276,30 @@ class PackedDownload(CardCase):
         self.meter.corrupt_chunk_once = True                            # a wrong byte in the packed stream
         path = self.card.download('LOG0002.CSV', self.tmp, 20000)
         self.assertEqual(slurp(path), sample_files()['LOG0002.CSV'][0])
+
+    def test_window_that_never_unpacks_is_read_plain(self):
+        self.meter.readz_bad_at = 8192                                  # ZF-2: firmware F-1.32 .. F-1.46 fixed-code fault
+        offsets = []
+        self.meter.on_readz = offsets.append
+        path = self.card.download('LOG0002.CSV', self.tmp, 20000)
+        self.assertEqual(slurp(path), sample_files()['LOG0002.CSV'][0])
+        self.assertEqual(offsets.count(8192), card.WINDOW_TRIES)       # three stagings of that window
+        self.assertEqual(self.count(card.T_READ), 1)                    # then one plain READ, for it only
+        self.assertEqual(card.LAST_PACKED['plain'], 1)
+
+    def test_cancel_during_the_packed_tries_reads_nothing_plain(self):
+        self.meter.readz_bad_at = 8192
+        client = self.card.c
+
+        def cancel_at(offset):
+            if offset == 8192:
+                client.cancelled = True
+        self.meter.on_readz = cancel_at
+        with self.assertRaises(card.CardError) as cm:
+            self.card.download('LOG0002.CSV', self.tmp, 20000)
+        self.assertNotIsInstance(cm.exception, card.PackedMismatch)
+        self.assertEqual(str(cm.exception), 'cancelled')
+        self.assertEqual(self.count(card.T_READ), 0)
 
     def test_unknown_version_asks_once(self):
         self.card = card.Card(make_client(self.meter), packed=None)      # page Ld shown at the connection

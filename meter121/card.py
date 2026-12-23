@@ -35,8 +35,9 @@ is the resend of that chunk (the data stays staged until the next READ).  A DELE
 gets "not found", which is taken as done.  The CRC-32 of the staged window is checked by the host after all its chunks
 arrived: on a mismatch the chunks of the window are requested again once (a chunk that passed the packet CRC-16 but is
 wrong cannot be told apart, so all are fetched again), then the window is staged again (READ repeated) up to
-WINDOW_TRIES times, then the transfer stops with an error.  Nothing is written to the local file before its window
-checked.
+WINDOW_TRIES times, then the transfer stops with an error; a READZ window that never unpacks to its CRC-32 in
+WINDOW_TRIES stagings is read plain instead (PackedMismatch: firmware F-1.32 .. F-1.46 built the fixed deflate code of
+literals 144..255 wrongly).  Nothing is written to the local file before its window checked.
 
 Local safety.  A file is written as <name>.part and renamed to <name> only when complete (os.replace is atomic on the
 same folder).  The sync never deletes anything in the local folder.  Names the card reports are used as local file
@@ -220,6 +221,12 @@ class CardError(RuntimeError):
         self.status = status
 
 
+class PackedMismatch(CardError):
+    """A READZ window whose packed bytes never unpacked to its CRC-32 (WINDOW_TRIES stagings).  Firmware F-1.32 ..
+    F-1.46 built the fixed deflate codes of literals 144..255 from 286 lengths instead of 288 (ZF-1, found
+    2026-12-18): such a window is read plain instead (Card.read_window)."""
+
+
 def check_name(name):
     """Refuse what the meter refuses (bftsd.s): 1 .. 63 bytes out of A-Z a-z 0-9 . _ space -, no "..", no space at either
     end, no dot at the end (FatFs would drop it and reach another file)."""
@@ -248,6 +255,12 @@ def check_local_name(name):
 
 # ---------------------------------------------------------------------------------------------------- requests
 RETRIES = 4                                        # sends of one request without a usable answer
+AHEAD_BYTES = 180                                  # _chunks_ahead: so much of an answer is here when the next is asked for
+AHEAD_HELD = 1                                     # the same with our module offering an MTU over 23: it holds a request
+                                                   # until the meter has sent its last byte (ble-module src/uart.c)
+AHEAD_LOOK = 0.004                                 # s between two looks at the bytes that came
+AHEAD_LOSSES = 5                                   # so often an early request goes wrong before a card operation stops them
+AHEAD_WAIT = 1.0                                   # s without an expected answer: the missing pieces one by one
 CHUNK_RETRIES = 8                                  # CHUNK is cheap and idempotent: more sends
 WINDOW_TRIES = 3                                   # stagings of one window until its CRC-32 matches
 # careful mode (old BLE112 module, firmware F-1.19 on; app.py): small answers, more sends (a damaged byte costs one small
@@ -280,6 +293,7 @@ class Client:
         self.send, self.answers = send, answers
         self.seq = 0
         self.cancelled = False
+        self.received = lambda: 0                      # app.py: bytes received on this connection (_chunks_ahead)
         self.block_time = 0.0                          # link 2 (app.py): seconds of one block at the pace; 0 without
         self.damage = None                             # E1h (app.py): () -> (damaged link 2 blocks so far, last_rx)
 
@@ -347,20 +361,24 @@ def _atomic_json(path, obj):
 
 
 class Card:
-    def __init__(self, client, careful=False, packed=False):
+    def __init__(self, client, careful=False, packed=False, ahead=False, ahead_bytes=AHEAD_BYTES):
         """`careful`: the meter has the old BLE112 module and firmware F-1.19 or newer (app.py): LIST in pages of
         CAREFUL_LIST_MAX entries and CHUNK in adaptive pieces (CAREFUL_SIZES), each sent up to CAREFUL_RETRIES times.
         `packed`: firmware F-1.32 or newer: file reads with READZ in windows of WINDOW_Z (the meter packs them); None:
         the version is not known (the companion connected while page Ld was shown, which does not answer the version
         question): the first read asks READZ once (PROBE_WAIT); firmware before F-1.32 answers no 0x82 to it (type 0x1A
         is "not allowed" there, answered with a 0x81 answer), so READ is used from then on.  self.packed holds the
-        result."""
+        result.  `ahead`: our own module firmware on a connection that loses nothing: _chunks_ahead, the next piece asked
+        for when `ahead_bytes` of the answer before it are here (app.py ahead_bytes)."""
         self.c = client
         self.careful = careful
+        self.ahead = ahead
+        self.ahead_bytes = ahead_bytes
+        self._ahead_losses = 0
         self.packed = packed
         if packed is not False:
             LAST_PACKED.clear()
-            LAST_PACKED.update(read=0, fetched=0)
+            LAST_PACKED.update(read=0, fetched=0, plain=0)
         self._size = CAREFUL_START                     # kept from window to window of one Card
         self._rtts = collections.deque(maxlen=CAREFUL_RTT_KEEP)
         self._most = CAREFUL_LIST_MAX                  # entries per careful LIST answer, kept from page to page
@@ -460,8 +478,12 @@ class Card:
             return self._careful_chunks(n)
         buf = bytearray()
         size = CHUNK
+        early = self._chunks_ahead(n) if self.ahead else {}
         for idx in range((n + size - 1) // size):
             want = min(size, n - idx * size)
+            if idx in early:
+                buf += early[idx]
+                continue
             for _ in range(CHUNK_RETRIES):
                 try:
                     status, field, data = self.c.request(T_CHUNK, chunk_request(idx), retries=1)
@@ -477,6 +499,45 @@ class Card:
             else:
                 raise CardError('chunk %d did not arrive' % idx)
         return bytes(buf)
+
+    def _chunks_ahead(self, n):
+        """{index: bytes} of the staged pieces with our module firmware (app.py), each piece asked for when ahead_bytes of
+        the answer before it are here.  The meter answers a request at once, and an answer that finds its queue still
+        holding the one before is dropped (121GW firmware ble/usart.s ble_tx_queue_put): with AHEAD_BYTES the meter has
+        sent all of the answer by then and only the module still holds the rest; with AHEAD_HELD (our module offering
+        an MTU over 23) the module holds the request until the meter has sent its last byte.  Ends at the first piece that does not come or is wrong (_chunks
+        asks for the missing ones one by one); after AHEAD_LOSSES of them no more pieces are asked for early."""
+        c, got, waiting, idx = self.c, {}, {}, 0
+        count = (n + CHUNK - 1) // CHUNK
+        while not c.answers.empty():
+            c.answers.get_nowait()
+        base = c.received()                                # bytes from the meter before the answer that comes now
+        end = time.monotonic() + AHEAD_WAIT
+        while len(got) < count:
+            if c.cancelled:
+                raise CardError('cancelled')
+            if idx < count and (not waiting or len(waiting) == 1 and c.received() - base >= self.ahead_bytes):
+                c.seq = (c.seq + 1) & 0xFFFF
+                waiting[c.seq] = idx
+                c.send(transfer.packet(T_CHUNK, c.seq, chunk_request(idx)))
+                idx += 1
+            try:
+                a = parse_answer(c.answers.get(timeout=AHEAD_LOOK))
+            except queue.Empty:
+                a = None
+            if a is not None and a[0] in waiting:
+                at = waiting.pop(a[0])
+                if a[1] == ST_OK and a[2] == at and len(a[3]) == min(CHUNK, n - at * CHUNK):
+                    got[at] = a[3]
+                    base += ANSWER_HEAD + len(a[3])
+                    end = time.monotonic() + AHEAD_WAIT
+                    continue
+                end = 0.0
+            if time.monotonic() >= end:
+                self._ahead_losses += 1
+                self.ahead = self._ahead_losses < AHEAD_LOSSES
+                return got
+        return got
 
     def _careful_wait(self):
         if not self._rtts:
@@ -547,7 +608,12 @@ class Card:
         if self.packed is None:
             self._probe_packed(name, offset, length)
         if self.packed:
-            return self._read_window_z(name, offset, length)
+            try:
+                return self._read_window_z(name, offset, length)
+            except PackedMismatch:
+                LAST_PACKED['plain'] = LAST_PACKED.get('plain', 0) + 1      # read plain below (ZF-2)
+                if self.c.cancelled:
+                    raise CardError('cancelled')                                # a cancel during the stagings sends no READ
         for _ in range(WINDOW_TRIES):
             n, crc = parse_read(*self.c.ok(T_READ, read_request(name, offset, length)))
             if n == 0:
@@ -574,7 +640,8 @@ class Card:
                     LAST_PACKED['read'] += n
                     LAST_PACKED['fetched'] += staged
                     return data
-        raise CardError('CRC-32 of %s at offset %d did not match after %d tries' % (name, offset, WINDOW_TRIES))
+        raise PackedMismatch('packed CRC-32 of %s at offset %d did not match after %d tries' % (name, offset,
+                                                                                          WINDOW_TRIES))
 
     def read_file(self, name, size, write, progress=None):
         """Read `size` bytes of the file through `write(bytes)` in checked windows; progress(done_bytes) after each."""

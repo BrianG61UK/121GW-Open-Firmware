@@ -58,6 +58,7 @@ DESK_STALE = 4.0                                 # seconds without a status fram
 DESK_PERIOD = 1.0                                # seconds between looks of the desk watcher
 DESK_PROBE_TIMEOUT = 1.5                         # seconds the page Ld has to answer a status request
 KEY_ECHO_WAIT = 1.0                              # seconds to wait for the echo of a key frame
+BL_VIA_FIRMWARE = (1, 4, 9)                      # firmware that installs a bootloader over the link itself (F-1.49)
 LEAVE_CANCEL_WAIT = 3.0                          # extra seconds Leave waits for a stopped card operation to give the link back
 LINK_WAIT = 2.5                                  # seconds a command waits for the link while the desk watcher's page check has it
 SETTINGS_WAIT = 120.0                            # seconds a settings command waits for one already running (a read on the old
@@ -378,6 +379,8 @@ class Companion:
         (else PACE_START), then key code 0xA8: from its echo on the meter sends link 2 blocks (frames.Link2 decodes them;
         firmware ble/link2.s).  Each step waits for its echo."""
         if not self.l2_supported():
+            if self.module_kind() == 'own' and self.link.l2.locked:
+                self._link2_end()
             return
         idx = self._pace_saved()
         idx = PACE_START if idx is None else idx
@@ -402,6 +405,31 @@ class Companion:
         self.l2c = {'on': True, 'pace': idx, 'clean': 0, 'win': None}
         self.event('link 2 on: readings in blocks with repair bytes, %.1f blocks a second' % (
             1.0 / (PACE_TICKS[idx] * frames.L2_TICK_S)))
+
+    def _link2_end(self):
+        """The meter still sends link 2 blocks from an earlier connection, but this module needs none: 0xFD ends them
+        (ble/link2.s l2_off) and the readings come plain."""
+        try:
+            with self._ops('link 2 off', need_desk=False, wait=LINK_WAIT):
+                if self.desk:                            # page Ld takes every byte: 0xFD would not end the blocks
+                    return
+                seen, end = self.link.plain_status, time.time() + 3.0
+                self.link.send(HB_OFF)
+                while time.time() < end and self.link.plain_status == seen:
+                    time.sleep(0.05)
+                if self.link.plain_status != seen:
+                    self.link.l2_expected = False
+                    self.event('link 2 of an earlier connection ended')
+                else:
+                    self.event('link 2 of an earlier connection: no plain reading after 0xFD')
+        except (RuntimeError, OSError, TimeoutError) as e:
+            self.event('link 2 of an earlier connection not ended: %s' % e)
+
+    def _new_sender(self):
+        """The sender for page Ld; with our module firmware several packets are on the way at a time
+        (transfer.Sender._run_ahead)."""
+        ahead = self.module_kind() == 'own' and self.link.stats.fast_write
+        return transfer.Sender(self.link.send, (lambda pkt: self.link.send(pkt, confirm=False)) if ahead else None)
 
     def _pace_saved(self):
         """The pace index saved for this meter (settings 'link_paces' by its Bluetooth address), measured by this version
@@ -444,7 +472,7 @@ class Companion:
         if not c.get('on'):
             return
         idx = max(0, c['pace'] - PACE_DOWN)
-        c['pace'] = idx
+        c['pace'], c['want'] = idx, None                 # a pace wanted from a download is overruled by the stall
         self._pace_save(idx)
         self.event('link 2: %s; %.1f blocks a second saved for the next connection' % (
             why, 1.0 / (PACE_TICKS[idx] * frames.L2_TICK_S)))
@@ -459,22 +487,52 @@ class Companion:
 
     def _pace_step(self, now):
         """Every PACE_WINDOW seconds (link 2 on): a lost block -> PACE_DOWN steps slower; PACE_UP_CLEAN clean windows ->
-        one step faster; readings but no blocks -> the meter left link 2 (a restart, a wake): asked again."""
+        one step faster; readings but no blocks -> the meter left link 2 (a restart, a wake): asked again.
+        P8: on page Ld (firmware F-1.32 on: its answers come in TEXT blocks) a key cannot reach the meter, so a window
+        with blocks is judged into c['want'] (a loss: PACE_DOWN below the pace in use, saved at once; PACE_UP_CLEAN clean
+        windows: one step above it, saved only once sent); a window without blocks (no answer queued) is not judged.
+        Off page Ld and with no card job running, the wanted pace is sent first."""
         c, L = self.l2c, self.link
         if not c.get('on'):
             return
-        if L.state != 'connected' or self.desk or self._update_active() or self.mode != 'firmware':
+        ld_judged = self.desk and self.packed_fw()       # F-1.32 on: page Ld answers in TEXT blocks
+        if L.state != 'connected' or (self.desk and not ld_judged) or self._update_active() or self.mode != 'firmware':
             c['win'] = None
             return
+        want = c.get('want')
+        if not self.desk and want is not None and not self.card_st['busy']:
+            try:
+                if want != c['pace']:
+                    self._pace_change(want, 'judged during a card transfer')
+                c['want'], c['want_err'] = None, None
+            except (RuntimeError, OSError, TimeoutError) as e:
+                if c.get('want_err') != str(e):          # want kept for the next step; the same failure noted once
+                    c['want_err'] = str(e)
+                    self.event('link 2 pace: %s (tried again)' % e)
         s = L.l2.stats
-        cur = (now, s['lost'], s['blocks'], self._st_n)
-        if c['win'] is None:
-            c['win'] = cur
+        cur = (now, s['lost'], s['blocks'], self._st_n, self.desk)
+        if c['win'] is None or c['win'][4] != self.desk:
+            c['win'] = cur                               # a new window when the page Ld comes or goes
             return
-        t0, lost0, blocks0, st0 = c['win']
+        t0, lost0, blocks0, st0, _ = c['win']
         if now - t0 < PACE_WINDOW:
             return
         c['win'] = cur
+        if self.desk:
+            lost = s['lost'] - lost0
+            if s['blocks'] == blocks0 and not lost:
+                return                                   # no answer was sent in this window: nothing to judge
+            if lost:
+                want = max(0, c['pace'] - PACE_DOWN)
+                c['want'], c['clean'] = want, 0
+                self._pace_save(want)
+                self.event('link 2: %d blocks lost in %.0f s on page Ld; %.1f blocks a second after it' % (
+                    lost, PACE_WINDOW, 1.0 / (PACE_TICKS[want] * frames.L2_TICK_S)))
+                return
+            c['clean'] += 1
+            if c['clean'] >= PACE_UP_CLEAN and c.get('want') is None and c['pace'] < len(PACE_TICKS) - 1:
+                c['want'] = c['pace'] + 1
+            return
         if s['blocks'] == blocks0 and self._st_n > st0:
             with self._ops('link 2', need_desk=False, wait=0.0):
                 if not (self._key_with_echo(0xAA + c['pace']) and self._l2_request()):
@@ -658,14 +716,39 @@ class Companion:
         link 2 on or off.  Link 2 repairs damaged bytes inside a block, but a block the PC's Bluetooth loses is gone,
         and with it the whole answer: a 232-byte piece needs 16 blocks in a row (GitHub issue 49, a USB dongle that lost
         a fifth of them: every download failed at chunk 0).  The adaptive pieces halve after a lost one and grow again
-        after good ones, so a good link still gets large pieces."""
+        after good ones, so a good link still gets large pieces.  Never with our module firmware."""
         return self.careful_wanted()
 
-    def careful_wanted(self):
-        """True when the link is to an old BLE112 module (MTU 23) and the firmware knows careful mode (F-1.19 on)."""
+    def module_kind(self):
+        """The Bluetooth module of this connection: 'new' (BGM220S, MTU 247), 'old' (BLE112 with its original firmware:
+        MTU 23), 'own' (BLE112 with our firmware: link.OWN_SERVICE), None when the Bluetooth
+        backend gives no MTU."""
+        st = self.link.stats
+        if st.own_module:
+            return 'own'
+        if st.mtu is None:
+            return None
+        if st.mtu != CAREFUL_MTU:
+            return 'new'
+        return 'old'
+
+    def ahead_bytes(self):
+        """Bytes of an answer that are here when the next card piece is asked for (card.Card): AHEAD_HELD when our
+        module offers an MTU over 23, as it does only at 115200 and only with the hold of a request until the meter is
+        quiet (ble-module src/att.c, src/uart.c); AHEAD_BYTES with our module otherwise; 0 = no early requests."""
+        st = self.link.stats
+        if self.module_kind() != 'own':
+            return 0
+        return card.AHEAD_HELD if st.mtu is not None and st.mtu > CAREFUL_MTU else card.AHEAD_BYTES
+
+    def _careful_fw(self):
+        """The meter's firmware knows careful mode (F-1.19 on)."""
         v = releases.version_of_meter(self.version)
-        return (self.link.stats.mtu == CAREFUL_MTU and self.fw_kind == 'fast' and v is not None
-                and v >= CAREFUL_MIN_VERSION)
+        return self.fw_kind == 'fast' and v is not None and v >= CAREFUL_MIN_VERSION
+
+    def careful_wanted(self):
+        """True when the link is to a BLE112 module with its original firmware and the meter knows careful mode."""
+        return self.module_kind() == 'old' and self._careful_fw()
 
     def _hb_loop(self):
         """IMP-56 (owner design 2026-11-08, GitHub issue 23): every second, outside every lock (the link test holds the
@@ -1013,7 +1096,7 @@ class Companion:
                                poll=self._version_kept_link)
             u.update(message='')
         else:
-            self._sender = transfer.Sender(self.link.send)
+            self._sender = self._new_sender()
             self._wait_ld()
             packed = self.packed_fw()
             self._send_tracked(lambda: self._sender.run(data, packed=packed), len(data), text)
@@ -1031,13 +1114,18 @@ class Companion:
         u.update(state='downloading', what='bootloader', step=text,
                  message='getting %s from the releases' % text if pick['data'] is None else 'checking %s' % text)
         first, boot = (releases.bootloader_files(pick['tag']) if pick['data'] is None else (None, pick['data']))
-        if self.bl == 'EEV':
+        fw = releases.version_of_meter(self.version)
+        # F-1.49 and newer write a release's bootloader into the free slot themselves (firmware ble/bft.s bft_install,
+        # owner 2026-12-23): over the open link at the module's speed, without the bootloader's update mode (B-1.18
+        # and older listen at 19200 only).  A file of your own (no install file) still goes through update mode
+        via_firmware = self.bl == 'EEV' or (first is not None and fw is not None and fw >= BL_VIA_FIRMWARE)
+        if via_firmware:
             if first is None:                            # install.plan refuses it earlier; never reached with a checked plan
                 raise transfer.TransferError('a bootloader file of your own is not sent to EEVblog\'s bootloader')
-            if releases.version_of_meter(self.version) is None or releases.version_of_meter(self.version) < (1, 0, 3):
+            if self.bl == 'EEV' and (fw is None or fw < (1, 0, 3)):
                 raise transfer.TransferError('the first bootloader install needs firmware F-1.03 or newer on the meter: '
                                              'update the firmware first')
-            self._sender = transfer.Sender(self.link.send)
+            self._sender = self._new_sender()
             self._wait_ld()
             packed = self.packed_fw()
             try:
@@ -1152,7 +1240,9 @@ class Companion:
     def _boot_send(self, data, kind, version, text):
         """Send `data` to the bootloader in update mode.  Returns None, or the NoEndAnswer when END went out and its
         answer did not come (the caller decides by the meter's report after the restart); other errors are raised."""
-        self._sender = transfer.BootSender(self.link.send)
+        ahead = self.module_kind() == 'own' and self.link.stats.fast_write    # as _new_sender: our module firmware
+        self._sender = transfer.BootSender(self.link.send, (lambda pkt: self.link.send(pkt, confirm=False)) if ahead
+                                           else None)
         packed = self.packed_bl()
         try:
             self._send_tracked(lambda: self._sender.run(data, kind, version, packed=packed), len(data), text)
@@ -1459,9 +1549,10 @@ class Companion:
             self._bft_lock.release()
             raise RuntimeError('show the SETUP page Ld on the meter first (Bluetooth on, logging off)')
         self._bft_what = what
-        sender = self._ops_sender = transfer.Sender(self.link.send)
+        sender = self._ops_sender = self._new_sender()
         client = card.Client(self.link.send, self._ext_answers)
         client.block_time = self._l2_block_time()
+        client.received = lambda: self.link.rx_bytes
         client.damage = self.link.l2_damage                          # E1h: early resend of a damaged careful piece; the
         pager = card.Client(self.link.send, self._ext_answers)     # SHOW / WHERE around the operation: not cancelled
         pager.block_time = client.block_time                         # by card_cancel (it reaches _card_client only)
@@ -1663,7 +1754,8 @@ class Companion:
         def run():
             try:
                 with self._ops(op, wait=LINK_WAIT) as (_, client):
-                    c = card.Card(client, careful=self.small_pieces(), packed=self._packed_card())
+                    c = card.Card(client, careful=self.small_pieces(), packed=self._packed_card(),
+                                  ahead=self.module_kind() == 'own', ahead_bytes=self.ahead_bytes() or card.AHEAD_BYTES)
                     st['result'] = job(c, progress)
                     if self.version is None and self.fw_kind != 'other':
                         self._readz_probe = c.packed         # found by asking (page Ld shown at the connection)
@@ -1916,7 +2008,8 @@ class Companion:
                 'link': {'state': L.state, 'detail': L.detail, 'device': L.device, 'found': L.found,
                          'rx_bytes': L.rx_bytes, 'rx_dropped': L.rx_dropped},
                 'meter': {'firmware': self.fw_kind, 'version': self.version, 'bootloader': self.bl, 'mode': self.mode,
-                          'xdiag': self.xdiag_on},
+                          'xdiag': self.xdiag_on, 'module': self.module_kind(),
+                          'module_version': self.link.stats.module_version},
                 'update': dict(self.update),
                 'companion': {'version': report.app_version(), 'newer': self.update.get('companion')},
                 'staged': self._staged_summary(),

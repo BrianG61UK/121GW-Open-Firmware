@@ -127,8 +127,14 @@ def link_details(app):
     w('advertisement signal  %s' % sig)
     w('MTU              %s' % ('%d bytes (bleak client mtu_size)' % st['mtu'] if st['mtu'] is not None else
                                'not available from the Bluetooth backend'))
-    w('careful mode     %s' % (('on: card and settings answers in adaptive small pieces (old BLE112 module, MTU 23)%s'
-                                % (', link 2 on' if app.l2c.get('on') else '')) if app.small_pieces() else
+    w('Bluetooth module %s' % {
+        'new': 'BGM220S (new revision)', 'old': 'BLE112 (old revision) with its original firmware',
+        'own': 'BLE112 (old revision) with our module firmware', None: 'not known'}[app.module_kind()])
+    w('careful mode     %s' % (('on: card and settings answers in adaptive small pieces (%s)%s'
+                                % ('old BLE112 module, MTU 23', ', link 2 on' if app.l2c.get('on') else ''))
+                               if app.small_pieces() else
+                               'off (our module firmware does not need it)'
+                               if app.module_kind() == 'own' else
                                'off (MTU %s; careful mode is for the old BLE112 module and firmware F-1.19 or newer)'
                                % (st['mtu'] if st['mtu'] is not None else 'unknown')))
     c = getattr(app, 'l2c', None) or {}
@@ -156,6 +162,9 @@ def link_details(app):
     if cp.get('read'):
         w('packed reads     last card read: %d bytes fetched for %d read (%.0f %%, F-1.32 READZ)' % (
             cp['fetched'], cp['read'], 100.0 * cp['fetched'] / cp['read']))
+    if cp.get('plain'):
+        w('packed windows   last card read: %d window(s) did not unpack to their CRC-32 and were read plain '
+          '(firmware F-1.32 .. F-1.46 fixed-code fault, ZF-1)' % cp['plain'])
     cs = card.LAST_CAREFUL
     if cs.get('pieces') or cs.get('again'):
         w('careful pieces   last card read: %d pieces, %d sent again; pieces by size: %s' % (

@@ -77,6 +77,8 @@ class FakeMeter:
         self.careful_fw = False                        # firmware F-1.19: LIST max, CHUNK len
         self.readz_fw = False                          # firmware F-1.32: READZ (0x1A), packed card reads
         self.readz_count = 0
+        self.readz_bad_at = None                       # offset whose packed stream never unpacks (ZF-1 firmware fault)
+        self.on_readz = None                           # on_readz(offset) before each READZ answer
         self.damage_over = None                        # answers with more data bytes than this never arrive intact
         self.damage_rate = 0.0                         # chance per answer byte to be damaged (the answer is then lost)
         self.rng = random.Random(9)                    # fixed seed: the same losses in every run
@@ -240,7 +242,11 @@ class FakeMeter:
             c = zlib.compressobj(6, zlib.DEFLATED, -12, 8, zlib.Z_FIXED)
             z = c.compress(raw) + c.flush()
             method = 1 if len(raw) >= 2 and len(z) < len(raw) else 0
+            if method and offset == self.readz_bad_at:
+                z = bytes([0xFF]) + z[1:]                  # BTYPE 3 (reserved): zlib refuses it at every staging
             self.staged = z if method else raw
+            if self.on_readz:
+                self.on_readz(offset)
             self.readz_count += 1
             return card.ST_OK, len(raw), struct.pack('<IHB', zlib.crc32(raw) & 0xFFFFFFFF, len(self.staged), method)
         if rtype == card.T_READ:

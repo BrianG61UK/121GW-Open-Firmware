@@ -143,6 +143,69 @@ class CarefulConnect(AppCase):
         self.app.version = 'F-1.19'
         self.assertFalse(self.app.careful_wanted())
 
+    def test_the_three_modules(self):
+        """New revision, old revision with its original firmware, old revision with our firmware."""
+        self.app.version = 'F-1.46'
+        st = self.app.link.stats
+        ours = ('write-without-response', 'write', 'notify', 'indicate')
+        for mtu, properties, kind, small, link2, fast in (
+                (247, ('write', 'notify'), 'new', False, False, False), (23, ('write', 'indicate'), 'old', True, True, False),
+                (23, ours, 'own', False, False, True), (23, ('write', 'notify', 'indicate'), 'own', False, False, False),
+                (23, ours, 'old', True, True, False), (23, (), 'old', True, True, False), (None, (), None, False, False, False)):
+            with self.subTest(mtu=mtu, properties=properties, kind=kind):
+                st.connected(mtu, properties, kind == 'own')     # only our firmware has the service
+                self.assertEqual((self.app.module_kind(), self.app.small_pieces(), self.app.l2_supported(), st.fast_write),
+                                 (kind, small, link2, fast))
+                self.assertIn('Bluetooth module ', report.build(self.app))
+
+    def test_only_our_module_gets_packets_ahead(self):
+        st = self.app.link.stats
+        fast = ('write', 'write-without-response', 'notify')
+        for mtu, own, want in ((23, True, True), (23, False, False), (247, False, False)):
+            with self.subTest(mtu=mtu, own=own):
+                st.connected(mtu, fast, own)
+                self.assertEqual(self.app._new_sender().send_ahead is not None, want)
+
+    def test_early_requests_at_the_first_bytes_only_when_our_module_holds_them(self):
+        """Our module offers an MTU over 23 only when it holds a request until the meter is quiet (ble-module
+        src/att.c, src/uart.c): then the next piece is asked for at the first bytes of an answer, else at 180."""
+        st = self.app.link.stats
+        fast = ('write', 'write-without-response', 'notify')
+        for mtu, own, want in ((104, True, card.AHEAD_HELD), (23, True, card.AHEAD_BYTES), (None, True, card.AHEAD_BYTES),
+                               (247, False, 0), (23, False, 0)):
+            with self.subTest(mtu=mtu, own=own):
+                st.connected(mtu, fast, own)
+                self.assertEqual(self.app.ahead_bytes(), want)
+
+    def test_our_module_never_gets_the_limits_of_the_others(self):
+        """Not after lost answers, and not when it negotiates a larger MTU."""
+        self.app.version = 'F-1.46'
+        self.app.link.state = 'connected'
+        st = self.app.link.stats
+        for mtu in (23, 247):
+            st.connected(mtu, ('write', 'write-without-response', 'notify'), True)
+            with self.app._ops('test', need_desk=False) as (sender, _):
+                sender.stats['timeouts'] = 9
+            with self.subTest(mtu=mtu):
+                self.assertEqual((self.app.module_kind(), self.app.small_pieces(), self.app.l2_supported(), st.fast_write),
+                                 ('own', False, False, True))
+                self.assertIsNotNone(self.app._new_sender().send_ahead)
+                self.assertIn('off (our module firmware', report.build(self.app))
+
+    def test_link_2_of_an_earlier_connection_is_ended(self):
+        self.app.version = 'F-1.46'
+        L = self.app.link
+        L.state = 'connected'
+        L.stats.connected(23, ('write', 'notify'), True)
+        L.l2.locked, L.l2_expected, sent = True, True, []
+
+        def send(data, **_kw):
+            sent.append(bytes(data))
+            L.plain_status += 1
+        L.send = send
+        self.app._link2_connect()
+        self.assertEqual((sent, L.l2_expected, self.app.l2c['on']), ([app_mod.HB_OFF], False, False))
+
     def test_piece_statistics_in_the_report(self):
         self.addCleanup(card.LAST_CAREFUL.clear)
         card.LAST_CAREFUL.clear()
@@ -418,8 +481,97 @@ class Link2Connect(AppCase):
         self.assertEqual(seen[0][1], card.ANSWER_HEAD + 4 * meter_settings.GET_PAGE_FIRST)
 
     def test_paused_on_page_ld(self):
+        """F-1.31 sends its page Ld answers plain (no blocks): page Ld windows are not judged (P8 (d))."""
         self.app._link2_connect()
         self.app.desk = True
         self.window(lost=5)
         self.assertEqual(self.app.l2c['pace'], app_mod.PACE_START)
+        self.assertIsNone(self.app.l2c.get('want'))
 
+    def ld_start(self):
+        """P8: F-1.32 (TEXT blocks on page Ld), link 2 on, page Ld shown; the keys sent so far."""
+        self.app.version = 'F-1.32'
+        self.app._link2_connect()
+        self.app.desk = True
+        return len(self.codes())
+
+    def leave_ld(self):
+        self.app.desk = False
+        self.app._pace_step(self.t)
+
+    def test_page_ld_loss_lowers_after_leaving_and_saves_at_once(self):
+        n = self.ld_start()
+        self.window(lost=3)
+        down = app_mod.PACE_START - app_mod.PACE_DOWN
+        self.assertEqual(len(self.codes()), n)                         # no key while page Ld owns the link
+        self.assertEqual(self.app.l2c['pace'], app_mod.PACE_START)
+        self.assertEqual(self.app.l2c['want'], down)
+        self.assertEqual(self.app.settings['link_paces'], {'AA:BB:CC:DD:EE:FF': down})
+        self.leave_ld()
+        self.assertEqual(self.codes()[-1], 0xAA + down)
+        self.assertEqual(self.app.l2c['pace'], down)
+        self.assertIsNone(self.app.l2c['want'])
+
+    def test_page_ld_clean_windows_one_step_up_saved_once_sent(self):
+        n = self.ld_start()
+        for _ in range(app_mod.PACE_UP_CLEAN + 3):                     # more clean windows: still one step
+            self.window()
+        self.assertEqual(len(self.codes()), n)
+        self.assertEqual(self.app.l2c['want'], app_mod.PACE_START + 1)
+        self.assertNotIn('AA:BB:CC:DD:EE:FF', self.app.settings.get('link_paces') or {})   # untried: not saved
+        self.leave_ld()
+        self.assertEqual(self.codes()[-1], 0xAA + app_mod.PACE_START + 1)
+        self.assertEqual(self.app.l2c['pace'], app_mod.PACE_START + 1)
+        self.assertEqual(self.app.settings['link_paces'], {'AA:BB:CC:DD:EE:FF': app_mod.PACE_START + 1})
+
+    def test_page_ld_windows_without_blocks_not_judged(self):
+        self.ld_start()
+        for _ in range(app_mod.PACE_UP_CLEAN + 1):
+            self.window(blocks=0)                                      # page shown, no answer queued
+        self.assertIsNone(self.app.l2c.get('want'))
+        self.assertEqual(self.app.l2c['clean'], 0)
+
+    def test_wanted_pace_waits_for_the_card_job(self):
+        self.ld_start()
+        self.window(lost=1)
+        self.app.desk = False
+        self.app.card_st['busy'] = True                                # the job still holds the link after _close_ld
+        n = len(self.codes())
+        self.app._pace_step(self.t)
+        self.assertEqual(len(self.codes()), n)
+        self.assertEqual(self.app.l2c['want'], app_mod.PACE_START - app_mod.PACE_DOWN)
+        self.app.card_st['busy'] = False
+        self.app._pace_step(self.t)
+        self.assertEqual(self.codes()[-1], 0xAA + app_mod.PACE_START - app_mod.PACE_DOWN)
+        self.assertIsNone(self.app.l2c['want'])
+
+    def test_page_ld_window_of_only_damaged_blocks_is_a_loss(self):
+        self.ld_start()
+        self.window(lost=2, blocks=0)                                  # every block of the window failed to decode
+        self.assertEqual(self.app.l2c['want'], app_mod.PACE_START - app_mod.PACE_DOWN)
+
+    def test_failed_send_of_the_wanted_pace_kept_noted_once(self):
+        self.ld_start()
+        self.window(lost=1)
+        self.app.desk = False
+        def busy(idx, why):
+            raise RuntimeError('the link is busy')
+        self.app._pace_change = busy
+        for _ in range(3):
+            self.app._pace_step(self.t)
+        self.assertEqual(self.app.l2c['want'], app_mod.PACE_START - app_mod.PACE_DOWN)
+        self.assertEqual(sum('the link is busy' in e for _, e in self.app.events), 1)
+
+    def test_a_stall_clears_the_wanted_pace(self):
+        self.ld_start()
+        for _ in range(app_mod.PACE_UP_CLEAN):
+            self.window()
+        self.assertEqual(self.app.l2c['want'], app_mod.PACE_START + 1)
+        self.app._pace_fail('the link stalled')
+        self.assertIsNone(self.app.l2c['want'])
+        self.assertEqual(self.app.l2c['pace'], app_mod.PACE_START - app_mod.PACE_DOWN)
+
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -94,10 +94,6 @@ class LinkReceive(unittest.TestCase):
         self.assertEqual([f for k, f in self.got if k == frames.STATUS], EXPECT)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class Certificates(unittest.TestCase):
     """GitHub issue 13: the packaged macOS program had no CA file; the downloads carry certifi's list."""
     def test_context_has_certifi_list(self):
@@ -271,3 +267,7 @@ class Link2(unittest.TestCase):
         d = frames.Link2()
         d.feed(state_block(0) + read_block(1) + read_block(3))
         self.assertEqual(d.stats['lost'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

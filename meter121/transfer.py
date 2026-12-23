@@ -2,7 +2,8 @@
 protocol of the two-part bootloader (bootloader/DESIGN.md 6.3, bootloader/src/bl_ble.s).
 
 Packet to the meter: B5 5B type seq(2) len(1) payload crc16(2), little-endian, CRC-16/CCITT-FALSE over type..payload.
-Answer: B5 5B 81 seq(2) 03 status next(2) crc16(2).  Stop and wait: every packet is answered before the next one goes.
+Answer: B5 5B 81 seq(2) 03 status next(2) crc16(2).  Stop and wait: every packet is answered before the next one goes,
+except with our own Bluetooth module firmware (Sender._run_ahead).
 The transfer works only while the meter shows the SETUP page Ld ("Ld-bt"); there the meter checks length, CRC-32 and the
 image header at END and writes the file as EEVBlog.bin.  Timeouts and retries are those of the sender that wrote a
 firmware image to a meter over Bluetooth (155 kB in 159 to 172 s, 2026-11-04).
@@ -30,6 +31,14 @@ FINAL_DYNAMIC = 5                                # first 3 bits of a piece the m
 RAW_PIECE = 0x8000                               # packed length flag: the piece is its raw bytes
 TIMEOUT_DATA = 5.0                               # answers came within 3.5 s in every report (2026-11-06..10)
 TIMEOUT_END = 120.0
+AHEAD_PACKETS = 3                                # with our module firmware: packets on the way at a time.  The meter handles
+                                                 # one, two more (480 bytes) fit its ring (bft.s BFT_RING_LEN 512)
+BOOT_AHEAD_PACKETS = 4                           # update mode with our module firmware: packets on the way.  The bootloader
+                                                 # handles one, three more (720 bytes) fit its ring (bl_ble.s RING_LEN 1024)
+AHEAD_LOSSES = 5                                 # breaks in one transfer until the rest goes one packet at a time
+AHEAD_WAIT = 1.0                                 # s without an answer until the rest goes one packet at a time
+AHEAD_SETTLE = 0.3                               # s for packets on the way to be answered or dropped (bft.s: 200 ms)
+STAGE, STAGE_PACKED = 8192, 6144                 # bytes the meter collects before a card write (BFT_STAGE_LEN, _ZBUF_OFF)
 RTO_MIN = 1.0                                    # shortest wait for a bootloader DATA answer (TCP's floor, RFC 6298 2.4)
 RETRIES = 8
 STATUS_TEXT = {0: 'accepted', 1: 'CRC wrong', 2: 'not the expected packet', 3: 'not allowed now', 4: 'size refused',
@@ -60,11 +69,81 @@ class NoEndAnswer(TransferError):
     drops the link).  Whether END was accepted is then decided by what the meter reports after its restart."""
 
 
-def pack_stream(data, piece=PIECE):
-    """The packed stream of `data` (module docstring): per piece raw length u16, packed length u16, raw deflate."""
+def _blank_block():
+    """One final deflate block with the dynamic code for PIECE bytes 0xFF.  zlib writes such a piece with the fixed code,
+    which the meter does not unpack, so empty areas of an image went out raw."""
+    bits = []
+
+    def put(value, count):                               # plain fields: lowest bit first
+        bits.extend(value >> i & 1 for i in range(count))
+
+    def code(value, count):                              # Huffman codes: highest bit first
+        bits.extend(value >> i & 1 for i in reversed(range(count)))
+
+    def zeros(n):                                        # n (11 .. 138) symbols that are not used
+        code(0, 1)
+        put(n - 11, 7)
+    put(FINAL_DYNAMIC, 3)
+    put(286 - 257, 5)
+    put(2 - 1, 5)
+    put(18 - 4, 4)
+    for symbol in (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1):
+        put({18: 1, 1: 2, 2: 2}.get(symbol, 0), 3)       # code lengths of the length alphabet
+    zeros(138)
+    zeros(117)                                           # literals 0 .. 254
+    code(3, 2)
+    code(3, 2)                                           # 255 and the end mark 256: two bits
+    zeros(27)
+    code(3, 2)
+    code(3, 2)                                           # lengths 284 and 285: two bits
+    code(2, 2)
+    code(2, 2)                                           # distances 1 and 2: one bit
+    code(0, 2)                                           # the byte 0xFF, then 7 x 258 and 241 more of it
+    for _ in range(7):
+        code(3, 2)
+        code(0, 1)
+    code(2, 2)
+    put(241 - 227, 5)
+    code(0, 1)
+    code(1, 2)                                           # end of the block
+    return bytes(sum(bit << i for i, bit in enumerate(bits[at:at + 8])) for at in range(0, len(bits), 8))
+
+
+BLANK, BLANK_BLOCK = b'\xFF' * PIECE, _blank_block()
+
+
+def card_writes(stream, size, packed):
+    """The numbers of the DATA packets that make the meter write to the card before it answers (bft.s .Lpk_data,
+    bft_zdata): it hears nothing meanwhile, so no packet may follow them before their answer."""
+    out, staged, received = set(), 0, 0
+    if not packed:
+        for n, at in enumerate(range(0, len(stream), MAX_PAYLOAD)):
+            staged += min(MAX_PAYLOAD, len(stream) - at)
+            if staged > STAGE - MAX_PAYLOAD or at + MAX_PAYLOAD >= size:
+                out.add(n)
+                staged = 0
+        return out
+    at = 0
+    while at < len(stream):
+        raw, length = struct.unpack_from('<HH', stream, at)
+        at += 4 + (length & ~RAW_PIECE)
+        received += raw
+        if staged + raw > STAGE_PACKED or received == size:
+            out.add((at - 1) // MAX_PAYLOAD)             # the packet with the last byte of the piece
+            staged = 0
+        staged += raw
+    return out
+
+
+def pack_stream(data, piece=PIECE, blank=False):
+    """The packed stream of `data` (module docstring): per piece raw length u16, packed length u16, raw deflate.
+    `blank`: pieces of 0xFF packed too (only with our module firmware)."""
     out = bytearray()
     for p in range(0, len(data), piece):
         raw = data[p:p + piece]
+        if blank and raw == BLANK:
+            out += struct.pack('<HH', PIECE, len(BLANK_BLOCK)) + BLANK_BLOCK
+            continue
         c = zlib.compressobj(9, zlib.DEFLATED, -11, 9)
         blk = c.compress(raw) + c.flush()             # Z_FINISH: the block ends in its last byte
         if _meter_takes(blk) and len(blk) < len(raw):
@@ -138,8 +217,9 @@ class Sender:
 
     HINT = ' (is "Ld-bt" still shown on the meter?)'    # added to "no answer": the page Ld must stay shown
 
-    def __init__(self, send):
+    def __init__(self, send, send_ahead=None):
         self.send = send
+        self.send_ahead = send_ahead              # sends without waiting for a confirmation (link.send): _run_ahead
         self.answers = queue.Queue()
         self.done = 0
         self.total = 0
@@ -217,7 +297,7 @@ class Sender:
         """Send `data` as EEVBlog.bin, or with kind 1 as the first-install file of the two-part bootloader (firmware
         F-1.03 on: the meter writes it to flash and restarts); `packed` (firmware F-1.32 on): as the packed stream.
         Returns the number of card sessions the meter had to repeat."""
-        stream = pack_stream(data) if packed else data
+        stream = pack_stream(data, blank=self.send_ahead is not None) if packed else data
         pkts = _packets(stream)
         self.total, self.done = len(stream), 0
         self.stats = dict(new_stats(), packets=len(pkts) + 2, file=len(data), sent=len(stream))  # START, data, END
@@ -226,6 +306,50 @@ class Sender:
             return self._run(pkts, data, kind, packed)
         finally:
             self.stats['seconds'] = time.monotonic() - t0
+
+    def _run_ahead(self, pkts, first, slow):
+        """The DATA packets from `first` on with up to AHEAD_PACKETS on the way (our module firmware: it loses nothing and
+        confirms no single write); `slow`: card_writes.  Returns the number of the first packet the meter has not
+        confirmed: all of them, or at the first missing, damaged or refused one."""
+        st = self.stats
+        while not self.answers.empty():
+            self.answers.get_nowait()
+        acked = sent = first
+        while acked < len(pkts):
+            while sent < len(pkts) and sent - acked < AHEAD_PACKETS and slow.isdisjoint(range(acked, sent)):
+                self.send_ahead(pkts[sent])
+                st['sends'] += 1
+                sent += 1
+            wait = TIMEOUT_DATA if not slow.isdisjoint(range(acked, sent)) else AHEAD_WAIT
+            t = time.monotonic()
+            got = None
+            while got is None and time.monotonic() < t + wait:
+                if self.cancelled:
+                    raise TransferError('cancelled')
+                try:
+                    got = self.answers.get(timeout=min(0.5, max(0.01, t + wait - time.monotonic())))
+                except queue.Empty:
+                    pass
+            if got is None:
+                st['timeouts'] += 1
+                st['waited_s'] += wait
+                break
+            seq, status, nxt = got
+            st['slowest_s'] = max(st['slowest_s'], time.monotonic() - t)
+            if status in (1, 2):
+                st['crc_wrong' if status == 1 else 'resync'] += 1
+                break
+            if status:
+                raise TransferError('packet %d: %s' % (seq, STATUS_TEXT.get(status, status)))
+            if acked <= seq < sent:                              # the meter takes them in order only: an answer
+                acked = seq + 1                                  # confirms the ones before it too
+                self.done = min(self.total, acked * MAX_PAYLOAD)
+            else:
+                st['stray'] += 1
+        else:
+            return acked
+        time.sleep(AHEAD_SETTLE)
+        return acked
 
     def _run(self, pkts, data, kind, packed=False):
         start = struct.pack('<II', len(data), zlib.crc32(data) & 0xFFFFFFFF)
@@ -238,8 +362,14 @@ class Sender:
         self.stats['start_s'] = time.monotonic() - t
         if status:
             raise TransferError('START: %s' % STATUS_TEXT.get(status, status))
-        n = 0
+        n = losses = 0
+        slow = card_writes(b''.join(p[6:-2] for p in pkts), len(data), packed) if self.send_ahead else ()
         while n < len(pkts):
+            if self.send_ahead and losses < AHEAD_LOSSES:
+                n = self._run_ahead(pkts, n, slow)
+                if n == len(pkts):
+                    break
+                losses += 1                                   # the packet it stopped at, by itself, then ahead again
             status, nxt = self._ask(pkts[n], n, TIMEOUT_DATA)
             if status == 2:
                 self.stats['resync'] += 1
@@ -272,7 +402,8 @@ def boot_version(sender, timeout=1.5):
 
 
 class BootSender(Sender):
-    """The bootloader's update protocol: START (the meter erases, then answers), DATA with two packets in flight, END
+    """The bootloader's update protocol: START (the meter erases, then answers), DATA with two packets in flight (with
+    our module firmware BOOT_AHEAD_PACKETS, sent without confirmation), END
     (the meter checks the flash and restarts half a second after its answer)."""
 
     HINT = ''                                     # the bootloader shows -IAP-, there is no page to keep shown
@@ -306,6 +437,9 @@ class BootSender(Sender):
         srtt = rttvar = None
         rto = TIMEOUT_DATA
         resent = 0
+        # our module firmware (send_ahead given): BOOT_AHEAD_PACKETS on the way, written without waiting for the
+        # module's confirmation, as page Ld does (Sender._run_ahead); else two, each write confirmed
+        window = BOOT_AHEAD_PACKETS if self.send_ahead else 2
         while acked < len(pkts):
             while not self.answers.empty():
                 self.answers.get_nowait()
@@ -313,8 +447,8 @@ class BootSender(Sender):
             inflight = 0
             stalled = False
             while acked < len(pkts) and not stalled:
-                while inflight < 2 and nxt_send < len(pkts):
-                    self.send(pkts[nxt_send])
+                while inflight < window and nxt_send < len(pkts):
+                    (self.send_ahead or self.send)(pkts[nxt_send])
                     st['sends'] += 1
                     nxt_send += 1
                     inflight += 1

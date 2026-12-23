@@ -23,7 +23,25 @@ SERVICE = '0bd51666-e7cb-469b-8e4d-2742f1ba77cc'
 CHAR = 'e7add780-b042-4876-aae1-112855353cc1'
 SCAN_SECONDS = 6.0
 WRITE_WAIT = 5.0                        # seconds a write may take before it counts as failed
+MIN_ATT_MTU = 23                        # the smallest ATT_MTU (Bluetooth Core Vol 3 Part F 3.2.8): 20 bytes per write
 HELD_CHECK_AFTER = 2                    # searches without the meter before asking whether the system holds it
+OWN_SERVICE = 'a1210001-5f2e-4b0a-9d61-7c3a86e2f410'    # only our own firmware of the BLE112 module has this service
+OWN_STATE = 'a1210002-5f2e-4b0a-9d61-7c3a86e2f410'      # its state: format, causes, counters, from format 2 the version
+
+
+def module_version(state):
+    """The version 'M-x.yz' at the end of our module's state (ble-module src/att.c load_state, format 2), '' for a
+    module firmware from before the version numbers (format 1), None when the state cannot be read."""
+    if not state:
+        return None
+    state = bytes(state)
+    if state[0] == 1:
+        return ''
+    if state[0] == 2 and len(state) >= 8 and len(state) >= 8 + 2 * state[7] + 6:
+        text = state[8 + 2 * state[7]:8 + 2 * state[7] + 6].decode('ascii', 'replace')
+        return text if text.startswith('M-') else None
+    return None
+WRITE_ROOM_WAIT = 1.0                  # seconds for the system to take one more write without response
 STOP_NOTIFY_WAIT = 2.0                  # seconds for unsubscribing the notifications before a disconnect (issue 23)
 RETRY_SECONDS = 3.0
 QUICK_RETRY = 0.5                       # the pause instead while the program waits for the meter in its update mode: the
@@ -79,6 +97,9 @@ class LinkStats:
         self.rssi = []                                  # [(connection number, dBm or None)] at discovery
         self.connections = 0
         self.mtu = None                                 # bleak client mtu_size of the last connection, None = not available
+        self.own_module = False                         # the module of the last connection has OWN_SERVICE
+        self.fast_write = False                         # ... and its data characteristic takes writes without response
+        self.module_version = None                      # ... and its version: 'M-x.yz', '' before numbering, None unknown
         self.disconnects = collections.deque(maxlen=DISCONNECTS_KEEP)   # (wall time, user?, reason)
         self.disconnect_count = 0
 
@@ -111,10 +132,15 @@ class LinkStats:
             self.rssi.append((self.connections + 1, rssi))
             del self.rssi[:-DISCONNECTS_KEEP]
 
-    def connected(self, mtu):
+    def connected(self, mtu, properties=(), own_module=False, version=None):
+        """`properties`: what the data characteristic offers (bleak's names), empty when the backend does not tell;
+        `version`: our module's version (module_version), None for another module or when not read."""
         with self._lock:
             self.connections += 1
             self.mtu = mtu
+            self.own_module = own_module
+            self.module_version = version if own_module else None
+            self.fast_write = own_module and 'write-without-response' in properties
             self._last = None                           # a gap never spans two connections
 
     def disconnect(self, reason, user=False, now=None):
@@ -278,11 +304,12 @@ class MeterLink:
         self.want = False
         self._call(self._stop)
 
-    def send(self, data, timeout=5.0):
+    def send(self, data, timeout=5.0, confirm=True):
         """Write bytes to the meter; raises RuntimeError when not connected, OSError when the write fails or is
-        cancelled (the connection went away under it), TimeoutError after `timeout` seconds."""
+        cancelled (the connection went away under it), TimeoutError after `timeout` seconds.  confirm=False (only with
+        stats.fast_write, else as True): no write waits for the module's confirmation."""
         try:
-            return asyncio.run_coroutine_threadsafe(self._send(bytes(data)), self._loop).result(timeout)
+            return asyncio.run_coroutine_threadsafe(self._send(bytes(data), confirm), self._loop).result(timeout)
         except concurrent.futures.CancelledError as e:   # a BaseException: it would end the calling thread
             raise OSError('the write was cancelled (the connection went away)') from e
 
@@ -460,7 +487,18 @@ class MeterLink:
                 mtu = int(client.mtu_size)                # not every backend knows it
             except Exception:                             # noqa: BLE001 - absent, or the backend raises: not available
                 mtu = None
-            self.stats.connected(mtu)
+            try:
+                properties = tuple(client.services.get_characteristic(CHAR).properties)
+                own = any(str(s.uuid).lower() == OWN_SERVICE for s in client.services)
+            except Exception:                             # noqa: BLE001 - not told: treated as the original module
+                properties, own = (), False
+            version = None
+            if own:
+                try:
+                    version = module_version(await asyncio.wait_for(client.read_gatt_char(OWN_STATE), WRITE_WAIT))
+                except Exception:                         # noqa: BLE001 - the version is shown only, never needed
+                    version = None
+            self.stats.connected(mtu, properties, own, version)
             self._set('connected', name)
             await gone.wait()
             self._client = None
@@ -471,7 +509,16 @@ class MeterLink:
             if self.want:
                 self._set('lost', 'the meter went away (auto power-off or out of range); looking for it again')
 
-    async def _send(self, data):
+    async def _write_room(self):
+        """macOS drops a write without response when its queue is full, and bleak 3.1.0 does not look
+        (corebluetooth/PeripheralDelegate.py write_characteristic): wait until the system says it takes one more."""
+        ready = getattr(getattr(getattr(self._client, '_backend', None), '_peripheral', None),
+                        'canSendWriteWithoutResponse', None)
+        end = time.monotonic() + WRITE_ROOM_WAIT
+        while ready is not None and not ready() and time.monotonic() < end:
+            await asyncio.sleep(0.002)
+
+    async def _send(self, data, confirm=True):
         """One write at a time (IMP-56 review: the heartbeat thread, key frames and page Ld packets are written from
         different threads; a second write while one is in flight is refused by some backends), each bounded by
         WRITE_WAIT so an abandoned write cannot pile up on a dead link; last_write is the time of the last write."""
@@ -480,15 +527,31 @@ class MeterLink:
         if self._wlock is None:
             self._wlock = asyncio.Lock()               # created on the link's own loop
         async with self._wlock:
-            return await self._send_one(data)
+            return await self._send_one(data, confirm)
 
-    async def _send_one(self, data):
+    async def _send_one(self, data, confirm=True):
         if self._client is None or self.state != 'connected':
             raise RuntimeError('not connected to a meter')
         t0 = time.monotonic()
         self.last_write = time.time()
         try:
-            await asyncio.wait_for(self._client.write_gatt_char(CHAR, data, response=True), WRITE_WAIT)
+            rest = data
+            if self.stats.fast_write:
+                # More than one write holds: all but the last piece without response, several in one connection event.
+                # The last one with response: the module has everything before it by then.  (As one write the system
+                # sends a long write, two events for every 18 bytes.)  A write without response holds ATT_MTU - 3
+                # bytes; an MTU the backend does not report counts as the smallest, 23 (Bluetooth Core Vol 3 Part F
+                # 3.2.8), so a packet sent ahead is never one oversized write.
+                mtu = self.stats.mtu
+                size = (mtu if mtu is not None and mtu > MIN_ATT_MTU else MIN_ATT_MTU) - 3
+                while len(rest) > size:
+                    await self._write_room()
+                    await asyncio.wait_for(self._client.write_gatt_char(CHAR, rest[:size], response=False), WRITE_WAIT)
+                    rest = rest[size:]
+                if not confirm:
+                    await self._write_room()
+            confirm = confirm or not self.stats.fast_write
+            await asyncio.wait_for(self._client.write_gatt_char(CHAR, rest, response=confirm), WRITE_WAIT)
         except Exception as e:
             self.stats.write_error('%s: %s' % (type(e).__name__, e))
             # one error type for the callers: bleak's own (BleakError "disconnected" while the meter restarts) is no
