@@ -222,8 +222,11 @@ class SDCard:
         self.wr_failed = False          # a block of the running CMD25 had a CRC error: later blocks are ignored (PLS 2.00 4.3.4)
         # test faults (scripts only, never set by the UI): the next n data blocks are disturbed on the bus as by line noise:
         # 'write_crc' the card sees a CRC error in a block it receives (negative CRC status token, nothing written),
-        # 'read_crc' the CRC16 the host receives after a block the card sends does not match (DCRCFAIL at the host)
-        self.faults = {'write_crc': 0, 'read_crc': 0, 'write_slow': 0}
+        # 'read_crc' the CRC16 the host receives after a block the card sends does not match (DCRCFAIL at the host),
+        # 'read_stall' the card takes a single-block read (state data) but sends nothing until CMD12 or CMD0 (a meter,
+        # 2026-12-13: a 128 GB card answered CMD13 with state data for 2.68 s after CMD17),
+        # 'stop_ignored' the card answers CMD12 in the data state but stays in it (D3: a stall that CMD12 does not end)
+        self.faults = {'write_crc': 0, 'read_crc': 0, 'write_slow': 0, 'read_stall': 0, 'stop_ignored': 0}
         self.write_slow_us = 900000.0   # test fault 'write_slow': busy time of such a block (longer than the firmware's 600 ms wait)
         self.b_bits = 0                 # status bits of type B (COM_CRC_ERROR, ILLEGAL_COMMAND): reported once
         self.c_bits = 0                 # status bits of type C (cleared by read)
@@ -415,6 +418,9 @@ class SDCard:
             return Reply(136, r2_frame(self.csd if i == 9 else self.cid))
         if i == 12:                                                  # STOP_TRANSMISSION
             if st == DATA:
+                if self.faults.get('stop_ignored', 0) > 0:           # test fault: answered, but the card stays in data
+                    self.faults['stop_ignored'] -= 1
+                    return Reply(48, short_frame(12, self._status(st, False)))
                 self.state = TRAN
                 self.data_dir = None
                 return Reply(48, short_frame(12, self._status(st, False)), stop_data=True)

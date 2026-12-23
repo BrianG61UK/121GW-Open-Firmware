@@ -3,7 +3,10 @@
 @ The routines disk_initialize, disk_status, disk_read, disk_write, disk_ioctl and get_fattime are the FatFs low-level
 @ interface (diskio) of drive 0, the SD card.  Sector size is 512 bytes; read and write address the card by byte address
 @ (sector * 512, the SDHC conversion to block numbers is done by sd_read_block and sd_write_blocks).  Every transfer is
-@ followed by polling the card state with CMD13 (sd_get_status) up to 20000 times until it is back in the transfer state.
+@ followed by polling the card state with CMD13 (sd_get_status) up to SD_STATUS_POLLS times (v2.05 20000, IMP-41) until
+@ it is back in the transfer state; in the production build a read first waits for the block's end without any command
+@ (sd_read_wait, D8b, F-1.45: at most 250 ms, STATUS 116 counts the blocks whose end did not come in that time: a card
+@ that sends nothing, or a lost DATAEND / DMA end interrupt).
 @ sd_bringup and sd_probe_mount are the "bring-up" that the log session and cal.bin run before opening files.
 @
 @ Deviation of this file: OF-42 (disk_read honours the sector count).
@@ -25,7 +28,10 @@
 sd_dg_count:    .space 2                    @ failed disk_read / disk_write calls since power-on
 sd_dg_sta:      .space 2                    @ SDIO_STA (low 16 bits) at the failure
 sd_dg_op:       .space 1                    @ 1 disk_read, 2 disk_write
-sd_dg_reason:   .space 1                    @ read: 1 no transfer state (CMD13 polls), 2 SDIO error, 3 data end / DMA end not seen;
+sd_dg_reason:   .space 1                    @ read: 1 no transfer state (CMD13 polls; D1: the same sector stalled twice),
+                                            @ 2 SDIO error, 3 data end / DMA end not seen, 4 (D3, production build) not
+                                            @ back in the transfer state after the CMD12 of a stall (bootloader build: 1),
+                                            @ 5 (D6, production build) error answer to CMD16 / CMD17;
                                             @ write: 1 no transfer state, 2 sd_wait_write ran out of polls (4) or CMD12 failed,
                                             @ 3 SDIO error code (CRC status token, timeout, underrun)
 sd_dg_terr:     .space 1                    @ sd_transfer_error at the failure
@@ -36,6 +42,8 @@ sd_dg_cndtr:    .space 2                    @ DMA2 channel 4 CNDTR (words still 
 sd_dg_dcount:   .space 2                    @ SDIO_DCOUNT (bytes still to receive, low 16 bits)
 sd_dg_stahi:    .space 2                    @ SDIO_STA bits 31..16 (FIFO state)
 sd_dg_recov:    .space 2                    @ reads taken on the hardware counters after the end wait ran out
+    .global sd_dg_stop
+sd_dg_stop:     .space 2                    @ D1: read stalls ended with CMD12 whose sector was then read again (disk_read)
     .global sd_dg_late, sd_dg_wphase, sd_dg_wticks, sd_dg_a22, sd_dg_retry
 sd_dg_late:     .space 2                    @ writes whose busy wait ran out but which ACMD22 confirmed as written (IMP-40)
     .equ SD_WR_TRIES, 3                     @ attempts of a block whose write wait ran out (IMP-40)
@@ -71,6 +79,74 @@ sd_dg_scrs:     .space 2                    @ SCR reads that ended without an er
 sd_dg_scr0:     .space 2                    @ of these: the polling loop had read no word when the block end was seen
 sd_dg_scr1:     .space 2                    @ of these: the polling loop had read one word (the rest came from the FIFO afterwards)
     .global sd_dg_r1, sd_dg_ticks, sd_dg_icount, sd_dg_ierr, sd_dg_scrs, sd_dg_scr0, sd_dg_scr1
+    .if !SD_READ_ONLY                       @ D3: production only, last in the section, so the bootloader's variables and
+                                            @ its image stay as they were (bootloader.ld links .bss_port* in input order)
+@ D3 (F-1.40): the SDIO and DMA state of the last read stall (disk_read, the CMD13 polls ran out with the card in the
+@ data state), taken before sd_read_abort, and the answer to the CMD12 that ended it; page Ld STATUS 57 .. 69
+    .global sd_dg_s_power, sd_dg_s_clkcr, sd_dg_s_dctrl, sd_dg_s_dlen, sd_dg_s_stalo, sd_dg_s_fifocnt, sd_dg_s_mask
+    .global sd_dg_s_dtimhi, sd_dg_s_dmaccr, sd_dg_s_c12err, sd_dg_s_respcmd, sd_dg_s_r1lo, sd_dg_s_r1hi
+sd_dg_s_power:  .space 2                    @ SDIO_POWER (PWRCTRL bits 1:0, 3 = on)
+sd_dg_s_clkcr:  .space 2                    @ SDIO_CLKCR (CLKDIV 7:0, CLKEN 8, WIDBUS 12:11)
+sd_dg_s_dctrl:  .space 2                    @ SDIO_DCTRL (DTEN 0, DTDIR 1, DMAEN 3, DBLOCKSIZE 7:4)
+sd_dg_s_dlen:   .space 2                    @ SDIO_DLEN (low 16 bits)
+sd_dg_s_stalo:  .space 2                    @ SDIO_STA bits 15..0 (error flags, CMDACT 11, RXACT 13)
+sd_dg_s_fifocnt: .space 2                   @ SDIO_FIFOCNT (words still to go through the FIFO, low 16 bits)
+sd_dg_s_mask:   .space 2                    @ SDIO_MASK (low 16 bits: the interrupt sources still enabled)
+sd_dg_s_dtimhi: .space 2                    @ SDIO_DTIMER bits 31..16
+sd_dg_s_dmaccr: .space 2                    @ DMA2 channel 4 CCR (EN 0, TCIE 1, TEIE 3, DIR 4)
+sd_dg_s_c12err: .space 2                    @ SD error code of the CMD12 answer (sd_stop_transfer: 0 ok, 1 CRC, 3 timeout,
+                                            @ 0x10 wrong command index, else an error bit of R1)
+sd_dg_s_respcmd: .space 2                   @ SDIO_RESPCMD after CMD12 (the index of the last answer received: 12 = CMD12)
+sd_dg_s_r1lo:   .space 2                    @ SDIO_RESP1 after CMD12, bits 15..0
+sd_dg_s_r1hi:   .space 2                    @ ... bits 31..16
+@ D8 (F-1.44): what the CMD13 polling of a block saw (sd_dg_p_*: the block being polled, cleared at its first poll;
+@ sd_dg_s_p*: copied at a read stall, STATUS 108 .. 115).  sd_get_state keeps a card status only when CMD13's answer
+@ has no error bit (sd_cmd_resp1_keep, mask 0xFDFFE008), and most error bits clear when read (PLS 6.00 Table 4-42,
+@ condition C), so the answers are taken from SDIO_RESP1 at every poll whose SDIO_RESPCMD is 13 and ORed.  A CMD13
+@ without an answer (CTIMEOUT) leaves RESPCMD / RESP1 of the previous answer: such a poll counts again in sd_dg_p_ans
+@ and adds nothing new to the OR.  The order of the four is fixed (sd_dg_stall_regs copies them as one block).
+    .global sd_dg_p_or, sd_dg_p_first, sd_dg_p_ans, sd_dg_p_bad
+    .global sd_dg_s_por, sd_dg_s_pfirst, sd_dg_s_pans, sd_dg_s_pbad, sd_dg_s_sector
+    .balign 4
+sd_dg_p_or:     .space 4                    @ OR of RESP1 over the polls whose RESPCMD was 13
+sd_dg_p_first:  .space 4                    @ RESP1 of the first such poll of the block
+sd_dg_p_ans:    .space 2                    @ polls whose RESPCMD was 13 (saturating at 0xFFFF)
+sd_dg_p_bad:    .space 2                    @ polls where sd_get_status returned 2 (CMD13 failed: no answer, CRC fail,
+                                            @ wrong index or an error bit in the card status; saturating)
+sd_dg_s_por:    .space 4                    @ at the last read stall: sd_dg_p_or (STATUS 108 / 109)
+sd_dg_s_pfirst: .space 4                    @ ... sd_dg_p_first (110 / 111)
+sd_dg_s_pans:   .space 2                    @ ... sd_dg_p_ans (112)
+sd_dg_s_pbad:   .space 2                    @ ... sd_dg_p_bad (113)
+sd_dg_s_sector: .space 4                    @ ... the sector that stalled (114 / 115)
+@ D5 (F-1.42): supply dips during card reads.  The PVD compares VDD (the MCU supply VDD_P, also the card's supply) with
+@ the PLS level of the sector (RM0038 5.4.1: 100 = 2.7 V, 101 = 2.9 V, 110 = 3.1 V; the levels rotate sector by
+@ sector); a dip is EXTI_PR bit 16 (VDD fell below the level during the sector) or PVDO set at its start or end.
+@ D5b: six categories, each counted per level: 0 card read with the Bluetooth module off, 1 card read with it on,
+@ 2 card write off, 3 card write on, 4 no card access (1 s window) off, 5 no card access on; "on" = PF15 (BT_CTL, the
+@ module supply switch) high in GPIOF_ODR.  Zero at every reset (.bss_port); page Ld STATUS 70 .. 107.
+    .global sd_pv_reads, sd_pv_dips, sd_pv_snap, sd_pv_nw, sd_pv_lvl, sd_pv_st, sd_pv_dip, sd_pv_last, sd_pv_cat
+    .global sd_pv_ist, sd_pv_itk, sd_pv_idip, sd_pv_ibt
+sd_pv_reads:    .space 36                   @ watched sectors / windows, category c level l at 2 * (3c + l) (u16 each,
+                                            @ saturating at 0xFFFF)
+sd_pv_dips:     .space 36                   @ of these: with a dip (same layout, 36 bytes on, u16 each, saturating)
+sd_pv_snap:     .space 2                    @ sd_pv_last at the last read stall (0: no stall since the reset)
+sd_pv_nw:       .space 2                    @ sectors read or written while the PVD was not ready (not watched), saturating
+sd_pv_last:     .space 2                    @ the last sector: level bits 1:0, category bits 4:2, dip bit 8, PVDO at its end
+                                            @ bit 9, not watched bit 15, bit 14 always set (so 0 means none)
+sd_pv_lvl:      .space 1                    @ level index 0..2 of the next watched sector or window
+sd_pv_st:       .space 1                    @ 0 nothing armed, 1 the sector is watched, 2 the sector is not watched
+sd_pv_dip:      .space 1                    @ PVDO at the start of the watched sector (0 / 1)
+sd_pv_cat:      .space 1                    @ category 0..3 of the armed sector
+sd_pv_ist:      .space 1                    @ idle window: 0 closed, 1 opens at the next 10 ms tick, 2 open
+sd_pv_itk:      .space 1                    @ 10 ms ticks of the open idle window
+sd_pv_idip:     .space 1                    @ PVDO at the start of the idle window
+sd_pv_ibt:      .space 1                    @ PF15 at the start of the idle window
+@ D8b (F-1.45): blocks whose end did not come within SD_READ_WAIT_TICKS of CMD17's answer (sd_read_wait), saturating;
+@ zero at every reset; page Ld STATUS 116
+    .global sd_dg_rwait
+    .balign 2
+sd_dg_rwait:    .space 2
+    .endif                                  @ !SD_READ_ONLY
     .previous
 
 @ OF-66: one sector for the DMA when the caller's buffer is not word aligned.  The SDIO DMA (DMA2 channel 4) moves words
@@ -88,6 +164,10 @@ sd_bounce:      .space 512
 @ names of the v2.05 variables used in this file (addresses unchanged, DESIGN.md 5.1)
     .equ fat_fs_obj,              ff16_fatfs            @ FATFS work area of drive 0 (production: R0.16 exFAT FATFS, 572 bytes, in .bss_port, IMP-32; v2.05: 0x20006830)
     .equ SD_STATUS_POLLS,         160000                @ CMD13 / end-wait polls: v2.05 20000 at 4 MHz, x8 at 32 MHz (IMP-41)
+    .equ SD_READ_WAIT_TICKS,      25                    @ D8b: 250 ms (10 ms ticks) for a block's end after CMD17's answer:
+                                                        @ above the 100 ms SDHC / SDXC read access limit (PLS 6.00 4.6.2.1)
+    .equ SD_READ_WAIT_POLLS,      400000                @ D8b: backstop when the tick counter does not run (half of
+                                                        @ SD_WRITE_POLLS, sdcard.s:35, whose loop is of the same kind)
     .equ sd_card_info,            v_20007698            @ 0x20007698 card information record (sdcard.s): capacity u64 at +0x48
     .equ sd_stop_condition,       v_20007EF0            @ 0x20007EF0 1 = the running transfer is a multi-block write that needs CMD12; 0 = single block read
     .equ sd_transfer_end,         v_20007EF4            @ 0x20007EF4 set to 1 by the SDIO interrupt at the end of the data transfer
@@ -108,6 +188,9 @@ sd_bounce:      .space 512
 FUNC sd_bringup_retry
     push    {r4, r5, r6, lr}                @ 0801F84C push {r4, r5, r6, lr}
     movs    r4, r0                          @ 0801F84E r4 = r0
+    .if !SD_READ_ONLY
+    bl      sd_pv_drop                      @ D5b: card start-up is card access, not an idle window
+    .endif
     movs    r5, #0                          @ 0801F850 r5 = 0
     movs    r0, #0                          @ 0801F852 r0 = 0
     movs    r6, r0                          @ 0801F854 r6 = r0
@@ -320,6 +403,9 @@ ENDFUNC sd_detect
 @ -----------------------------------------------------------------------------
 FUNC sd_power_off
     push    {r4, lr}                        @ 08022932 push {r4, lr}
+    .if !SD_READ_ONLY
+    bl      sd_pv_drop                      @ D5b: card power-off is card access, not an idle window
+    .endif
     movs    r4, #0                          @ 08022934 r4 = 0
     movs    r0, #0                          @ 08022936 r0 = 0
     bl      sdio_set_power_state            @ 08022938 call sdio_set_power_state
@@ -346,6 +432,9 @@ ENDFUNC sd_power_off
 FUNC disk_initialize
     push    {r3, r4, r5, lr}                @ 08023F5C push {r3, r4, r5, lr}
     movs    r4, r0                          @ 08023F5E r4 = r0
+    .if !SD_READ_ONLY
+    bl      sd_pv_drop                      @ D5b: card start-up is card access, not an idle window
+    .endif
     movs    r5, #0x29                       @ 08023F60 r5 = 0x29
     bl      sd_init                         @ 08023F62 call sd_init
     movs    r5, r0                          @ 08023F66 r5 = r0
@@ -393,8 +482,10 @@ ENDFUNC disk_status
 @ Replaces : 0x08023F7E FUN_08023F7E (v2.05)
 @ In       : r0 = drive (0), r1 = buffer, r2 = first sector number, r3 = sector count (strict image: u8, as the BYTE of
 @            FatFs R0.08a; production image: the UINT of FatFs R0.16, IMP-29)
-@ Out      : r0 = 0 ok, 2 the card did not return to the transfer state within 20000 status polls, 1 (RES_ERROR) the SDIO
-@            reported an error for the block or its data end / DMA end did not come within 20000 polls (OF-59)
+@ Out      : r0 = 0 ok, 2 the card did not return to the transfer state within SD_STATUS_POLLS status polls (v2.05:
+@            20000 at 4 MHz; 160000 at 32 MHz, IMP-41) for the second time in one sector, or not after the CMD12 of the
+@            first time (D1), 1 (RES_ERROR) the SDIO reported an error for the block or its data end / DMA end did not
+@            come within SD_STATUS_POLLS polls (OF-59)
 @ Clobbers : r1-r3, r12, flags (AAPCS)
 @ Context  : main only
 @ Spec     : v2.05 listing 0x08023F7E..0x08023FB7; the SD command sequence per sector (CMD16 512, CMD17 sector, then CMD13
@@ -407,6 +498,9 @@ ENDFUNC disk_status
 @            routine.  The port reads the sectors one by one (sector s + i into buffer + 512 * i), like disk_write, and stops
 @            at the first failure.  OF-57: the 64-bit byte address (v2.05: upper word 0, wrong past 4 GiB).  OF-59: each block
 @            is taken only after the SDIO data end and the DMA end, and an SDIO error (sd_transfer_error) fails the read.
+@            D1 (IMP-69, FEATURES.md 2.42): a sector whose status poll runs out (the card stays in the data state) is
+@            ended with sd_read_abort (CMD12 and the SDIO / DMA state cleared), the card is polled back to the transfer
+@            state and the sector is read once more (flag [sp + 4]); v2.05 returned 2 at once.
 @ -----------------------------------------------------------------------------
 @ -----------------------------------------------------------------------------
 @ sd_dg_note - record a failed disk_read / disk_write (production image only, diagnosis)
@@ -561,9 +655,557 @@ LFUNC sd_dg_end_state
 ENDFUNC sd_dg_end_state
     .ltorg
 
+    .if !SD_READ_ONLY                       @ D3: production only
+@ -----------------------------------------------------------------------------
+@ sd_read_wait - D8b: wait for the end of the block CMD17 started, without sending a command
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, flags
+@ Note     : leaves when sd_transfer_end and sd_dma_end are both set (the SDIO data end and the DMA end, set by the
+@            SDIO and DMA2 channel 4 handlers), or sd_transfer_error is set, or SDIO_STA has a data error flag (0x23A,
+@            as .Ldr_end tests); or when SD_READ_WAIT_TICKS ticks of v_20007FC6 have passed or SD_READ_WAIT_POLLS polls
+@            ran out: then sd_dg_rwait + 1 (saturating) and disk_read's CMD13 poll takes over as before (a card still
+@            in the data state ends in the stall path with CMD12).  ST's stm32l152d_eval_sdio_sd.c V1.0.1 and
+@            stm324xg_eval_sdio_sd.c V1.1.1 wait in SD_WaitReadOperation before the caller's SD_GetStatus (CMD13);
+@            Linux does not poll CMD13 after a read (block.c mmc_blk_card_busy).  On F-1.44 CMD13 reached the card
+@            while it sent the block (diskio.s disk_read before D8b).
+@ -----------------------------------------------------------------------------
+LFUNC sd_read_wait
+    ldr r3, =v_20007FC6
+    ldrh r3, [r3]                           @ r3 = tick at the start
+    ldr r2, =SD_READ_WAIT_POLLS             @ r2 = backstop
+1:  ldr r0, =sd_transfer_error
+    ldrb r0, [r0]
+    cbnz r0, 3f                             @ an SDIO data error: .Ldr_end reports it
+    ldr r0, =(SDIO_BASE + SDIO_STA)
+    ldr r0, [r0]
+    movw r1, #0x23a
+    tst r0, r1
+    bne 3f                                  @ a data error flag in SDIO_STA
+    ldr r0, =sd_transfer_end
+    ldr r0, [r0]
+    ldr r1, =sd_dma_end
+    ldr r1, [r1]
+    ands r0, r0, r1
+    bne 3f                                  @ both ends seen: the block is in the buffer
+    ldr r1, =v_20007FC6
+    ldrh r0, [r1]
+    subs r0, r0, r3
+    uxth r0, r0                             @ ticks since the start (the counter wraps at 16 bits)
+    cmp r0, #SD_READ_WAIT_TICKS
+    bhs 2f
+    subs r2, r2, #1
+    bne 1b
+2:  ldr r1, =sd_dg_rwait                    @ the end did not come in time
+    ldrh r0, [r1]
+    movw r2, #0xffff
+    cmp r0, r2
+    it ne
+    addne r0, r0, #1
+    strh r0, [r1]                           @ sd_dg_rwait + 1, saturating
+3:  bx lr
+ENDFUNC sd_read_wait
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ sd_dg_p_clear - D8: the polling of a block begins: sd_dg_p_or, _first, _ans, _bad set to 0
+@ Clobbers : r0, r1
+@ -----------------------------------------------------------------------------
+LFUNC sd_dg_p_clear
+    movs r0, #0
+    ldr r1, =sd_dg_p_or
+    str r0, [r1]                            @ sd_dg_p_or
+    str r0, [r1, #4]                        @ sd_dg_p_first
+    str r0, [r1, #8]                        @ sd_dg_p_ans, sd_dg_p_bad
+    bx lr
+ENDFUNC sd_dg_p_clear
+
+@ -----------------------------------------------------------------------------
+@ sd_dg_p_note - D8: one poll of the block done: keep what its CMD13 answer said
+@ In       : r0 = result of sd_get_status (0 transfer state, 1 another state, 2 CMD13 failed)
+@ Out      : r0 unchanged
+@ Clobbers : r1-r3, flags
+@ Note     : SDIO_RESPCMD bits 5:0 = index of the last answer received (RM0038 29.9.5); 13: RESP1 (29.9.6) is a CMD13
+@            card status (or the one of an earlier poll when this CMD13 got none, see the variables).  The first poll of
+@            a block follows CMD17's answer (index 17), so sd_dg_p_first is never an older block's.
+@ -----------------------------------------------------------------------------
+LFUNC sd_dg_p_note
+    ldr r1, =SDIO_BASE
+    ldr r2, [r1, #SDIO_RESPCMD]
+    and r2, r2, #0x3f
+    cmp r2, #13
+    bne 2f                                  @ no CMD13 answer in the registers: nothing to keep
+    ldr r2, [r1, #SDIO_RESP1]               @ r2 = card status
+    ldr r1, =sd_dg_p_or
+    ldr r3, [r1]
+    orrs r3, r3, r2
+    str r3, [r1]                            @ sd_dg_p_or |= status
+    ldrh r3, [r1, #8]                       @ r3 = sd_dg_p_ans
+    cbnz r3, 1f                             @ not the first answer
+    str r2, [r1, #4]                        @ sd_dg_p_first = status
+1:  movw r2, #0xffff
+    cmp r3, r2
+    it ne
+    addne r3, r3, #1
+    strh r3, [r1, #8]                       @ sd_dg_p_ans + 1, saturating
+2:  cmp r0, #2
+    bne 3f
+    ldr r1, =sd_dg_p_bad
+    ldrh r3, [r1]
+    movw r2, #0xffff
+    cmp r3, r2
+    it ne
+    addne r3, r3, #1
+    strh r3, [r1]                           @ sd_dg_p_bad + 1, saturating
+3:  bx lr
+ENDFUNC sd_dg_p_note
+
+@ -----------------------------------------------------------------------------
+@ sd_dg_stall_regs - D3: record the SDIO and DMA registers at a read stall (disk_read, before sd_read_abort changes them)
+@ In       : r0 = the sector that stalled (D8)
+@ Out      : -
+@ Clobbers : r0-r2, flags
+@ Note     : reads only registers without a read side effect (RM0038 29.9: POWER, CLKCR, DTIMER, DLEN, DCTRL, STA,
+@            MASK, FIFOCNT; 11.4.3 CCR); SDIO_FIFO (a read takes a word out) is not read.  Each value is stored as its
+@            low 16 bits (DTIMER: bits 31..16), STATUS 57 .. 65.  D8: the sector and what the CMD13 polling of the
+@            block saw (sd_dg_p_*), STATUS 108 .. 115.
+@ -----------------------------------------------------------------------------
+LFUNC sd_dg_stall_regs
+    ldr r1, =sd_dg_s_por
+    str r0, [r1, #12]                       @ sd_dg_s_sector
+    ldr r2, =sd_dg_p_or
+    ldr r0, [r2]
+    str r0, [r1]                            @ sd_dg_s_por
+    ldr r0, [r2, #4]
+    str r0, [r1, #4]                        @ sd_dg_s_pfirst
+    ldr r0, [r2, #8]
+    str r0, [r1, #8]                        @ sd_dg_s_pans, sd_dg_s_pbad
+    ldr r2, =SDIO_BASE
+    ldr r0, [r2, #SDIO_POWER]
+    ldr r1, =sd_dg_s_power
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_CLKCR]
+    ldr r1, =sd_dg_s_clkcr
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_DCTRL]
+    ldr r1, =sd_dg_s_dctrl
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_DLEN]
+    ldr r1, =sd_dg_s_dlen
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_STA]
+    ldr r1, =sd_dg_s_stalo
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_FIFOCNT]
+    ldr r1, =sd_dg_s_fifocnt
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_MASK]
+    ldr r1, =sd_dg_s_mask
+    strh r0, [r1]
+    ldr r0, [r2, #SDIO_DTIMER]
+    lsrs r0, r0, #16
+    ldr r1, =sd_dg_s_dtimhi
+    strh r0, [r1]
+    ldr r2, =(DMA2_BASE + DMA_CH4_CCR)
+    ldr r0, [r2]
+    ldr r1, =sd_dg_s_dmaccr
+    strh r0, [r1]
+    bx lr
+ENDFUNC sd_dg_stall_regs
+    .ltorg
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_ready - D5: is the PVD ready to watch?
+@ In       : -
+@ Out      : r0 = 1 ready; 0 not ready (PVD was off: PLS of the current level and PVDE set now; or VREFINT not ready)
+@ Clobbers : r0-r3, flags
+@ Context  : main only
+@ Note     : PVD off: power-on, or switched off before STOP by brd/stop.s.  VREFINT not ready: PWR_CSR VREFINTRDYF 0
+@            (up to 3 ms after STOP with ULP set, RM0038 5.2.x).
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_ready
+    ldr     r3, =PWR_CR
+    ldr     r0, [r3]
+    tst     r0, #PWR_CR_PVDE
+    bne     1f
+    bic     r0, r0, #0xe0                   @ PLS[2:0] (bits 7:5)
+    ldr     r1, =sd_pv_lvl
+    ldrb    r1, [r1]
+    adds    r1, r1, #4                      @ level 0..2 = PLS 100 / 101 / 110 (2.7 / 2.9 / 3.1 V)
+    orr     r0, r0, r1, lsl #5
+    orr     r0, r0, #PWR_CR_PVDE
+    str     r0, [r3]                        @ PVD on at the current level
+    movs    r0, #0
+    bx      lr
+1:  ldr     r0, [r3, #4]                    @ PWR_CSR
+    ubfx    r0, r0, #3, #1                  @ VREFINTRDYF (RM0038 5.4.2 bit 3)
+    bx      lr
+ENDFUNC sd_pv_ready
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_open - D5: start watching: EXTI line 16 (the PVD output, RM0038 10.2.5) gets its rising edge (VDD falls below
+@            the level) and its interrupt line, its pending bit cleared
+@ In       : -
+@ Out      : r0 = PVDO now (1 = VDD already below the level: a supply already below gives no edge)
+@ Clobbers : r0-r2, flags
+@ Context  : main only
+@ Note     : the interrupt line is needed for the pending bit to latch a fall (RM0038 10.2.4: the pending bit is set
+@            on the interrupt path); NVIC IRQ 1 stays disabled (sys/vectors.s: its vector is sys_fault_safe).
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_open
+    ldr     r2, =EXTI_RTSR
+    ldr     r1, [r2]
+    orr     r1, r1, #0x10000
+    str     r1, [r2]                        @ line 16: rising edge of the PVD output
+    ldr     r2, =EXTI_IMR
+    ldr     r1, [r2]
+    orr     r1, r1, #0x10000
+    str     r1, [r2]                        @ line 16 interrupt line on (its NVIC IRQ 1 stays off)
+    ldr     r2, =EXTI_PR
+    mov     r1, #0x10000
+    str     r1, [r2]                        @ its pending bit cleared (write 1)
+    ldr     r0, =PWR_CSR
+    ldr     r0, [r0]
+    ubfx    r0, r0, #2, #1                  @ PVDO now
+    bx      lr
+ENDFUNC sd_pv_open
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_off - D5: stop watching: EXTI line 16 interrupt line off, its pending bit and NVIC IRQ 1 pending cleared (a
+@            pending bit left with the line on would end the STOP wait of brd/stop.s at once)
+@ In       : -
+@ Out      : -
+@ Clobbers : r1-r2
+@ Context  : main only
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_off
+    ldr     r2, =EXTI_IMR
+    ldr     r1, [r2]
+    bic     r1, r1, #0x10000
+    str     r1, [r2]                        @ line 16 interrupt line off
+    ldr     r2, =EXTI_PR
+    mov     r1, #0x10000
+    str     r1, [r2]                        @ its pending bit cleared
+    ldr     r2, =NVIC_ICPR0
+    movs    r1, #2
+    str     r1, [r2]                        @ IRQ 1 (PVD) pending cleared in the NVIC
+    bx      lr
+ENDFUNC sd_pv_off
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_drop - D5b: end any watch without counting it (an open idle window, an armed sector)
+@ In       : -
+@ Out      : -
+@ Clobbers : flags only (r0-r2 saved)
+@ Context  : main only: sd_pv_arm, sd_bringup_retry, sd_power_off, disk_initialize (card access that is not a sector),
+@            fn_0801C522 (brd/stop.s: before STOP, also from sys_fault_safe)
+@ -----------------------------------------------------------------------------
+FUNC sd_pv_drop
+    push    {r0, r1, r2, lr}
+    movs    r0, #0
+    ldr     r1, =sd_pv_st
+    strb    r0, [r1]                        @ nothing armed
+    ldr     r1, =sd_pv_ist
+    strb    r0, [r1]                        @ idle window closed: the next opens two 10 ms ticks on at the earliest
+    bl      sd_pv_off
+    pop     {r0, r1, r2, pc}
+ENDFUNC sd_pv_drop
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_arm - D5 / D5b: watch the supply during the sector about to be read or written (disk_read before
+@            sd_read_block, disk_write before sd_write_blocks)
+@ In       : r0 = kind: 0 read, 1 write
+@ Out      : -
+@ Clobbers : r0-r3, flags
+@ Context  : main only (disk_read, disk_write)
+@ Note     : an open idle window ends uncounted first (sd_pv_drop).  Category = 2 * kind + PF15 (GPIOF_ODR bit 15,
+@            BT_CTL: the Bluetooth module supply switched on; key_ble_on is not used, the heartbeat switches the
+@            module off for 5 s with it still set, ble/heartbeat.s).  PVD not ready (sd_pv_ready): the sector is not
+@            watched.  Else the watch starts (sd_pv_open) and PVDO at the start is kept.  The PLS of the level was
+@            written at the end of the previous watched sector or window (sd_pv_close), so its settling falls between.
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_arm
+    push    {r4, lr}
+    bl      sd_pv_drop                      @ an open idle window ends uncounted: card access follows
+    ldr     r1, =(GPIOF_BASE + GPIO_ODR)
+    ldr     r1, [r1]
+    ubfx    r1, r1, #15, #1                 @ PF15: the Bluetooth module supply on
+    orr     r0, r1, r0, lsl #1              @ category 0..3
+    ldr     r2, =sd_pv_cat
+    strb    r0, [r2]
+    bl      sd_pv_ready
+    cbz     r0, 2f                          @ not ready: not watched
+    bl      sd_pv_open
+    ldr     r1, =sd_pv_dip
+    strb    r0, [r1]                        @ PVDO at the start
+    movs    r0, #1                          @ watched
+    b       3f
+2:  movs    r0, #2                          @ not watched
+3:  ldr     r1, =sd_pv_st
+    strb    r0, [r1]
+    pop     {r4, pc}
+ENDFUNC sd_pv_arm
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_close - D5b: end a watched sector or window and count it
+@ In       : r0 = PVDO at its start (0 / 1), r1 = category 0..5
+@ Out      : r0 = dip (pending bit 16 | PVDO now | PVDO at the start), r1 = PVDO now, r2 = level index of the
+@            sector or window
+@ Clobbers : r0-r3, r12, flags
+@ Context  : main only (sd_pv_disarm, sd_pv_idle)
+@ Note     : the watch ends (sd_pv_off); sd_pv_reads and, with a dip, sd_pv_dips of category and level counted
+@            (saturating); the next level written to PLS now, so that it settles before the next sector or window.
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_close
+    push    {r4, r5, r6, lr}
+    mov     r4, r1                          @ r4 = category
+    ldr     r2, =EXTI_PR
+    ldr     r3, [r2]
+    ubfx    r3, r3, #16, #1                 @ a fall below the level during the sector or window
+    orrs    r0, r0, r3
+    ldr     r1, =PWR_CSR
+    ldr     r1, [r1]
+    ubfx    r6, r1, #2, #1                  @ r6 = PVDO now
+    orr     r5, r0, r6                      @ r5 = dip
+    bl      sd_pv_off
+    ldr     r2, =sd_pv_lvl
+    ldrb    r3, [r2]                        @ r3 = level
+    add     r1, r4, r4, lsl #1
+    add     r1, r1, r3                      @ r1 = 3 * category + level
+    ldr     r2, =sd_pv_reads
+    add     r2, r2, r1, lsl #1              @ this category's and level's counter
+    ldrh    r1, [r2]
+    adds    r1, r1, #1
+    lsrs    r12, r1, #16
+    it      eq
+    strheq  r1, [r2]                        @ saturating at 0xFFFF
+    cbz     r5, 1f                          @ no dip
+    ldrh    r1, [r2, #36]                   @ sd_pv_dips of the same category and level (36 bytes on)
+    adds    r1, r1, #1
+    lsrs    r12, r1, #16
+    it      eq
+    strheq  r1, [r2, #36]
+1:  mov     r4, r3                          @ r4 = level of this sector or window
+    adds    r3, r3, #1                      @ the next level
+    cmp     r3, #3
+    it      eq
+    moveq   r3, #0
+    ldr     r2, =sd_pv_lvl
+    strb    r3, [r2]
+    ldr     r2, =PWR_CR
+    ldr     r1, [r2]
+    bic     r1, r1, #0xe0
+    adds    r3, r3, #4
+    orr     r1, r1, r3, lsl #5
+    str     r1, [r2]                        @ its PLS now, so that it settles before the next sector or window
+    mov     r0, r5
+    mov     r1, r6
+    mov     r2, r4
+    pop     {r4, r5, r6, pc}
+ENDFUNC sd_pv_close
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_disarm - D5 / D5b: end the watch of the sector just read or written (success, error or stall) and count it
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, r12, flags
+@ Context  : main only (disk_read, disk_write)
+@ Note     : nothing armed: returns at once.  Watched: counted by sd_pv_close in the category kept by sd_pv_arm;
+@            sd_pv_last = level | category << 2 | dip << 8 | PVDO now << 9 | bit 14.  Not watched: sd_pv_nw counted,
+@            sd_pv_last with bits 15 and 14.
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_disarm
+    ldr     r3, =sd_pv_st
+    ldrb    r0, [r3]
+    cmp     r0, #0
+    beq     9f
+    movs    r1, #0
+    strb    r1, [r3]                        @ nothing armed any more
+    cmp     r0, #1
+    beq     1f
+    ldr     r1, =sd_pv_nw                   @ not watched
+    ldrh    r0, [r1]
+    adds    r0, r0, #1
+    lsrs    r2, r0, #16
+    it      eq
+    strheq  r0, [r1]                        @ saturating at 0xFFFF
+    movw    r0, #0xc000
+    ldr     r2, =sd_pv_last
+    strh    r0, [r2]                        @ not watched: bits 15 and 14
+9:  bx      lr
+1:  push    {r4, lr}
+    ldr     r1, =sd_pv_cat
+    ldrb    r4, [r1]                        @ r4 = category 0..3
+    ldr     r0, =sd_pv_dip
+    ldrb    r0, [r0]                        @ PVDO at the start
+    mov     r1, r4
+    bl      sd_pv_close                     @ r0 = dip, r1 = PVDO now, r2 = level
+    lsls    r1, r1, #9
+    orr     r1, r1, r0, lsl #8
+    orr     r1, r1, #0x4000
+    orr     r1, r1, r4, lsl #2
+    orrs    r1, r1, r2
+    ldr     r2, =sd_pv_last
+    strh    r1, [r2]                        @ level, category, dip, PVDO now, bit 14
+    pop     {r4, pc}
+ENDFUNC sd_pv_disarm
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_idle - D5b: one 10 ms tick of the watch while the card is not accessed (sys/main.s step 4, after the 10 ms
+@            flag of sys_tim2_isr was consumed)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, r12, flags
+@ Context  : main only
+@ Note     : sd_pv_ist 0 (closed: after reset, card access, STOP preparation, or a window dropped): 1, so that a PLS
+@            written by the last sector or window has one tick (10 ms) to settle.  1: the window opens when the PVD
+@            is ready (sd_pv_ready; else again at the next tick), PVDO and PF15 kept, state 2.  2: after
+@            SD_PV_TICKS ticks (1 s) the window closes: PF15 changed during it: dropped uncounted; else counted in
+@            category 4 + PF15 (sd_pv_close, which writes the next PLS); state 1.  Card access in between drops the
+@            window (sd_pv_drop), so a counted window held no card access.
+@ -----------------------------------------------------------------------------
+    .equ SD_PV_TICKS, 100                   @ 10 ms ticks of one idle window (1 s)
+FUNC sd_pv_idle
+    ldr     r3, =sd_pv_ist
+    ldrb    r0, [r3]
+    cmp     r0, #1
+    beq     1f
+    bhi     2f
+    movs    r0, #1                          @ closed: the window opens at the next tick
+    strb    r0, [r3]
+    bx      lr
+1:  push    {r4, lr}
+    bl      sd_pv_ready
+    cbz     r0, 8f                          @ PVD switched on now or VREFINT not ready: again at the next tick
+    bl      sd_pv_open
+    ldr     r1, =sd_pv_idip
+    strb    r0, [r1]                        @ PVDO at the start
+    ldr     r1, =(GPIOF_BASE + GPIO_ODR)
+    ldr     r1, [r1]
+    ubfx    r1, r1, #15, #1
+    ldr     r2, =sd_pv_ibt
+    strb    r1, [r2]                        @ PF15 at the start
+    movs    r1, #0
+    ldr     r2, =sd_pv_itk
+    strb    r1, [r2]
+    movs    r1, #2
+    ldr     r2, =sd_pv_ist
+    strb    r1, [r2]                        @ open
+8:  pop     {r4, pc}
+2:  ldr     r1, =sd_pv_itk
+    ldrb    r0, [r1]
+    adds    r0, r0, #1
+    strb    r0, [r1]
+    cmp     r0, #SD_PV_TICKS
+    it      lo
+    bxlo    lr                              @ the window goes on
+    push    {r4, lr}
+    movs    r0, #1
+    strb    r0, [r3]                        @ closed: the next window opens at the next tick
+    ldr     r1, =(GPIOF_BASE + GPIO_ODR)
+    ldr     r1, [r1]
+    ubfx    r1, r1, #15, #1                 @ PF15 now
+    ldr     r2, =sd_pv_ibt
+    ldrb    r2, [r2]
+    cmp     r1, r2
+    beq     3f
+    bl      sd_pv_off                       @ the module was switched during the window: dropped uncounted
+    pop     {r4, pc}
+3:  adds    r1, r1, #4                      @ category 4 (Bluetooth off) / 5 (on)
+    ldr     r0, =sd_pv_idip
+    ldrb    r0, [r0]
+    bl      sd_pv_close
+    pop     {r4, pc}
+ENDFUNC sd_pv_idle
+
+@ -----------------------------------------------------------------------------
+@ sd_pv_stall - D5: end the watch of a stalled sector and keep its result for the diagnosis (STATUS 106)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, r12, flags
+@ Context  : main only (disk_read)
+@ -----------------------------------------------------------------------------
+LFUNC sd_pv_stall
+    push    {r4, lr}
+    bl      sd_pv_disarm
+    ldr     r1, =sd_pv_last
+    ldrh    r0, [r1]
+    ldr     r1, =sd_pv_snap
+    strh    r0, [r1]
+    pop     {r4, pc}
+ENDFUNC sd_pv_stall
+    .ltorg
+    .endif                                  @ !SD_READ_ONLY
+
+@ -----------------------------------------------------------------------------
+@ sd_read_abort - D1: end a single-block read the card has not finished (disk_read, the card still in the data state
+@ when the CMD13 polls ran out)
+@ In       : -
+@ Out      : -
+@ Clobbers : r0-r3, flags (r4 saved)
+@ Context  : main only
+@ Note     : order (design D1, critique 4): every SDIO interrupt source masked first, so that no flag of the aborted
+@            transfer reaches the handler after the retry has unmasked its sources (the handler would find no flag and
+@            mask everything, and the retry would end on the hardware counters); then the data path off (SDIO_DCTRL = 0,
+@            RM0038 29.9.8) and DMA2 channel 4 off (CCR EN, RM0038 11.4.3) with its flags cleared (IFCR bits 15..12);
+@            the receive FIFO emptied (SDIO_FIFO read while STA RXDAVL, at most 32 words, the FIFO depth); CMD12 STOP
+@            (the card goes from data to tran, PLS 4.3.1; the error bits of its answer are not used: the caller's CMD13
+@            poll decides; D3, production build: the answer is recorded for the diagnosis, STATUS 66 .. 69); then
+@            every static SDIO flag (ICR 0x5FF) and a pending SDIO interrupt (IRQ45, NVIC ICPR1 bit 13) cleared.
+@ -----------------------------------------------------------------------------
+LFUNC sd_read_abort
+    push    {r4, lr}
+    movw    r0, #0xc33a
+    movs    r1, #0
+    bl      sdio_it_config                  @ every SDIO interrupt source masked (as the handler does at its end)
+    ldr     r1, =SDIO_BASE
+    movs    r0, #0
+    str     r0, [r1, #SDIO_DCTRL]           @ data path state machine off
+    ldr     r1, =(DMA2_BASE + DMA_CH4_CCR)
+    ldr     r0, [r1]
+    bic     r0, r0, #1
+    str     r0, [r1]                        @ DMA2 channel 4 off
+    ldr     r1, =(DMA2_BASE + DMA_IFCR)
+    mov     r0, #0xf000
+    str     r0, [r1]                        @ its flags TE HT TC GIF cleared
+    movs    r4, #32                         @ at most 32 words (the receive FIFO)
+1:  ldr     r1, =SDIO_BASE
+    ldr     r0, [r1, #SDIO_STA]
+    tst     r0, #0x200000                   @ RXDAVL: a word in the receive FIFO
+    beq     2f
+    ldr     r0, [r1, #SDIO_FIFO]            @ read and dropped
+    subs    r4, r4, #1
+    bne     1b
+2:  bl      sd_stop_transfer                @ CMD12
+    .if !SD_READ_ONLY                       @ D3: the CMD12 answer recorded (production only)
+    ldr     r1, =sd_dg_s_c12err
+    strh    r0, [r1]                        @ its SD error code
+    ldr     r2, =SDIO_BASE
+    ldr     r0, [r2, #SDIO_RESPCMD]
+    ldr     r1, =sd_dg_s_respcmd
+    strh    r0, [r1]                        @ index of the last answer received (RM0038 29.9.5)
+    ldr     r0, [r2, #SDIO_RESP1]
+    ldr     r1, =sd_dg_s_r1lo
+    strh    r0, [r1]
+    lsrs    r0, r0, #16
+    ldr     r1, =sd_dg_s_r1hi
+    strh    r0, [r1]                        @ its card status (stale when CMD12 got no answer: sd_dg_s_c12err tells)
+    .endif                                  @ !SD_READ_ONLY
+    ldr     r1, =(SDIO_BASE + SDIO_ICR)
+    movw    r0, #0x5ff
+    str     r0, [r1]                        @ every static flag of the aborted transfer cleared
+    ldr     r1, =(NVIC_ICPR0 + 4)
+    mov     r0, #0x2000
+    str     r0, [r1]                        @ a pending SDIO interrupt (IRQ45 = ICPR1 bit 13) cleared
+    pop     {r4, pc}
+ENDFUNC sd_read_abort
+    .ltorg
+
 FUNC disk_read
     push    {r4, r5, r6, r7, r8, lr}
     sub     sp, sp, #8                      @ [sp] = byte count argument of sd_read_block (8-byte aligned frame)
+    movs    r7, #0
+    str     r7, [sp, #4]                    @ D1: [sp+4] = 1 while the current sector is read again after a stall
     movs    r4, r0                          @ r4 = drive (unused; r4 is the DMA buffer of the block below)
     mov     r8, r1                          @ r8 = buffer
     movs    r5, r2                          @ r5 = first sector
@@ -576,6 +1218,10 @@ FUNC disk_read
     moveq   r4, r8                          @ aligned: the block goes straight to the caller's buffer
     ldrne   r4, =sd_bounce                  @ not aligned: into sd_bounce, copied out below
     ldr     r7, =SD_STATUS_POLLS            @ r7 = status polls (v2.05 0x08023F8C: 20000; IMP-41: x8 for 32 MHz)
+    .if !SD_READ_ONLY
+    movs    r0, #0                          @ kind: read
+    bl      sd_pv_arm                       @ D5: the supply watched during this sector (also its read after a stall)
+    .endif
     movs    r0, #0x200
     str     r0, [sp]                        @ block length 0x200 (5th argument)
     lsls    r2, r5, #9                      @ r2:r3 = 64-bit byte address = sector * 512 (sd_read_block turns it into the block
@@ -590,18 +1236,68 @@ FUNC disk_read
     mov     r0, r4
     mov     r1, r4                          @ v2.05 passes the buffer twice (0x08023F9A); OF-66: the DMA buffer of this block
     bl      sd_read_block
+    .if !SD_READ_ONLY
+    cmp     r0, #0                          @ D6: an error answer to CMD16 / CMD17 (sd_read_block switched the
+    bne     .Ldr_cmd_fail                   @ interrupts, data path and DMA off again): no block is coming
+    bl      sd_read_wait                    @ D8b: no CMD13 while the block is coming (ST's SD_WaitReadOperation order)
+    .endif
     bl      sd_dg_start                     @ diagnosis: the polling begins
+    .if !SD_READ_ONLY
+    bl      sd_dg_p_clear                   @ D8: what the polling of this block sees, from zero
+    .endif
 .Ldr_poll:
     bl      sd_get_status                   @ 0 = card in the transfer state
+    .if !SD_READ_ONLY
+    bl      sd_dg_p_note                    @ D8: keep this poll's CMD13 answer (r0 kept)
+    .endif
     cmp     r0, #0
     beq     .Ldr_end
     subs    r7, r7, #1                      @ 0x08023FA8
     cmp     r7, #0                          @ 0x08023FAA: kept although subs set the flags, so that one poll takes the
                                             @ v2.05 instruction count and the number of CMD13 commands per sector is v2.05's
     bne     .Ldr_poll                       @ at most 20000 polls (0x08023FAC)
+    @ D1 (2026-12-13, a meter: a 128 GB card answered CMD13 with state data for 2.68 s after CMD17 and the next card
+    @ session failed at open): the card is still in the data state.  Record the transfer state (sd_dg_end_state:
+    @ diagnosis values 7..11 then hold the state of this stall), stop the transfer (sd_read_abort: CMD12 takes the card
+    @ from data to tran, PLS 4.3.1) and read the same sector once more.  A second stall of the sector ends the call as
+    @ before (2), with the card stopped, so the next card session starts from the transfer state.
+    bl      sd_dg_end_state                 @ result unused: only the recorded state counts here
+    .if !SD_READ_ONLY
+    bl      sd_pv_stall                     @ D5: the supply watch of this sector ended and kept (STATUS 76)
+    mov     r0, r5                          @ D8: the sector
+    bl      sd_dg_stall_regs                @ D3: the SDIO and DMA registers of this stall (a second stall of the sector
+                                            @ replaces those of the first)
+    .endif
+    bl      sd_read_abort
+    ldr     r0, [sp, #4]
+    cmp     r0, #0
+    bne     .Ldr_stall_fail                 @ this sector stalled twice
+    ldr     r7, =SD_STATUS_POLLS
+2:  bl      sd_get_status                   @ the card back in the transfer state?
+    cmp     r0, #0
+    beq     3f
+    subs    r7, r7, #1
+    bne     2b
+    .if !SD_READ_ONLY
+    movw    r0, #0x104                      @ D3: the card did not come back to the transfer state after CMD12
+    bl      sd_dg_note                      @ (production build: its own reason 4; the bootloader keeps 0x101)
+    movs    r0, #2
+    b       .Ldr_ret
+    .else
+    b       .Ldr_stall_fail
+    .endif
+3:  movs    r0, #1
+    str     r0, [sp, #4]                    @ the sector is read once more
+    ldr     r1, =sd_dg_stop
+    ldrh    r0, [r1]
+    adds    r0, r0, #1
+    strh    r0, [r1]
+    b       .Ldr_next                       @ r5 (sector), r6 (count) and r8 (buffer) unchanged
+.Ldr_stall_fail:
     movw    r0, #0x101
-    bl      sd_dg_note                      @ diagnosis: read, no transfer state
-    movs    r0, #2                          @ timeout: RES_ERROR
+    bl      sd_dg_note                      @ diagnosis: read, no transfer state (the sector stalled twice; bootloader
+                                            @ build: also not back in the transfer state after CMD12)
+    movs    r0, #2                          @ timeout: 2 as v2.05 (FatFs takes any value but 0 as a disk error)
     b       .Ldr_ret
     @ OF-59: the card has sent the block; wait for the SDIO data end and the DMA end, or an SDIO error (v2.05 takes the
     @ buffer as soon as the card is back in the transfer state and never looks at sd_transfer_error)
@@ -640,13 +1336,27 @@ FUNC disk_read
     adds    r0, r0, #1
     strh    r0, [r1]
     b       .Ldr_ok
+    .if !SD_READ_ONLY
+.Ldr_cmd_fail:
+    movw    r0, #0x105
+    bl      sd_dg_note                      @ diagnosis: read, the card refused the read command (D6, reason 5)
+    b       .Ldr_err
+    .endif
 .Ldr_flag:
     movw    r0, #0x102
     bl      sd_dg_note                      @ diagnosis: read, SDIO error
 .Ldr_err:
+    .if !SD_READ_ONLY
+    bl      sd_pv_disarm                    @ D5: the supply watch of this sector ended and counted
+    .endif
     movs    r0, #1                          @ RES_ERROR
     b       .Ldr_ret
 .Ldr_ok:
+    .if !SD_READ_ONLY
+    bl      sd_pv_disarm                    @ D5: the supply watch of this sector ended and counted
+    .endif
+    movs    r0, #0
+    str     r0, [sp, #4]                    @ D1: the retry flag is cleared for the next sector
     cmp     r4, r8
     beq     1f
     mov     r0, r8                          @ OF-66: the block came into sd_bounce: copy it to the caller's buffer
@@ -713,6 +1423,8 @@ FUNC disk_write
     bl      sd_copy512
     ldr     r8, =sd_bounce
 2:
+    movs    r0, #1                          @ kind: write
+    bl      sd_pv_arm                       @ D5b: the supply watched during this block (also its repeat, IMP-40)
     adds    r1, r5, r7                      @ r1 = sector of this block (first sector + i)
     ldr     r0, =sd_cur_sec
     str     r1, [r0]                        @ diagnosis: the block and its DMA source (sd_dg_wtimeout)
@@ -749,11 +1461,13 @@ FUNC disk_write
     subs.w  r9, r9, #1                      @ 08024016 r9 = r9 - 1
     cmp.w   r9, #0                          @ 0802401A compare r9 with 0
     bne     .Ldisk_write_400E               @ 0802401E if (r9 != 0) goto 0x802400E
+    bl      sd_pv_disarm                    @ D5b: the supply watch of this block ended and counted
     movw    r0, #0x201
     bl      sd_dg_note                      @ diagnosis: write, no transfer state
     movs    r0, #2                          @ 08024020 r0 = 2
     b       .Ldisk_write_402A               @ 08024022 goto 0x802402A
 .Ldisk_write_4024:                      @ v2.05 0x08024024, reached from 0x08024014
+    bl      sd_pv_disarm                    @ D5b: the supply watch of this block ended and counted (programming done)
     ldr     r0, [sp, #8]
     cbz     r0, 1f
     @ IMP-40: the busy wait only ran out of time (sd_wait_write 4: no SDIO error, CMD12 answered) and the card is back in

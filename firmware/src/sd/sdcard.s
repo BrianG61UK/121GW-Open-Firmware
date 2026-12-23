@@ -1139,18 +1139,30 @@ ENDFUNC sd_select_deselect
 @ sd_read_block - start a single block read by DMA (ST SD_ReadBlock)
 @ Replaces  : 0x08022FCE FUN_08022FCE (v2.05), called by disk_read
 @ In        : r0 = destination buffer, r1 = unused (v2.05 passes the buffer twice), r2 = byte address low, r3 = byte address high, [sp] = block size (0x200)
-@ Out       : -
+@ Out       : production build (D6): r0 = 0, or the error code of the CMD16 / CMD17 answer (sd_cmd_resp1_error's codes);
+@             bootloader build (SD_READ_ONLY): -
 @ Clobbers  : r0-r3, flags (v2.05 regeffects.txt; r4-r11 preserved)
 @ Context   : main only
 @ RAM       : clears sd_transfer_error 0x200080F7, sd_transfer_end 0x20007EF4, sd_stop_condition 0x20007EF0, SDIO_DCTRL; reads sd_card_type
 @ Spec      : v2.05 listing 0x08022FCE..0x080230EB; PLS 2.00 4.3.4 (CMD17), 4.3.13 (CMD16)
 @ Note      : for an SDHC card (type 2) the block size is forced to 512 and the address becomes a block number (address >> 9).
-@             CMD16 sets the block length, the data path is configured for a single block from card to host (DTIMER 0xFFFFFFFF,
+@             v2.05's order (the bootloader build; the production build's order is the D6 paragraph below):  CMD16 sets the block length, the data path is configured for a single block from card to host (DTIMER 0xFFFFFFFF,
 @             length = block size, block size 2^9), CMD17 with the address, then SDIO interrupts are enabled (mask 0x32A: DCRCFAIL,
 @             DTIMEOUT, DATAEND, RXOVERR, STBITERR), DMAEN is set and DMA2 channel 4 is started (sd_dma_start_rx).  The caller polls
 @             sd_get_status; the data arrives by DMA while the SDIO interrupt sets sd_transfer_end.
 @ -----------------------------------------------------------------------------
+@ D6 (F-1.43, production build): the interrupts, DMAEN and DMA2 channel 4 are set up before CMD16, as ST's later driver
+@             (stm324xg_eval_sdio_sd.c V1.1.1, SD_ReadBlock: SDIO_ITConfig, SDIO_DMACmd(ENABLE), SD_LowLevel_DMA_RxConfig,
+@             then CMD16, DataConfig, CMD17); v2.05 (ST SPL V3.5.0) did it after CMD17's answer had been polled, and with
+@             hardware flow control off (CLKCR 0x0101) the card's data then waits in the 32-word FIFO (RM0038 29.3) with
+@             nothing draining it.  Before that every static SDIO flag is cleared (ICR 0x7FF, RM0038 29.9.12) and words
+@             left in the receive FIFO by an errored block are read and dropped, so neither a stale flag nor a stale word
+@             reaches this block; the answers of CMD16 / CMD17 clear only the command flags (sd_cmd_resp1_keep 0xC5, as
+@             CMD13, IMP-34), so the data flags of the block already arriving survive; on an error answer the interrupts,
+@             the data path and the DMA channel are switched off again and the error is returned (disk_read: reason 5).
+@             The bootloader (SD_READ_ONLY) keeps v2.05's body byte for byte.
 FUNC sd_read_block
+    .if SD_READ_ONLY                        @ bootloader: v2.05's order (its image stays B-1.18's)
     push.w  {r4, r5, r6, r7, r8, lr}        @ 08022FCE push {r4, r5, r6, r7, r8, lr}
     movs    r7, r0                          @ 08022FD2 r7 = r0
     movs    r4, r2                          @ 08022FD4 r4 = r2
@@ -1271,6 +1283,107 @@ FUNC sd_read_block
     uxtb    r0, r0                          @ 080230E6 r0 = u8(r0)
 .Lsd_read_block_30E8:                   @ v2.05 0x080230E8, reached from 0x08023052, 0x080230C8
     pop.w   {r4, r5, r6, r7, r8, pc}        @ 080230E8 pop {r4, r5, r6, r7, r8, pc}
+    .else                                   @ production: D6, ST's order
+    push.w  {r4, r5, r6, r7, r8, lr}        @ the same frame as v2.05: the 5th argument at [sp, #0x18]
+    movs    r7, r0                          @ r7 = destination buffer
+    movs    r4, r2                          @ r4 = byte address low
+    movs    r5, r3                          @ r5 = byte address high
+    ldr     r6, [sp, #0x18]                 @ r6 = block size (5th argument, 0x200)
+    movs    r0, #0
+    ldr     r1, =sd_transfer_error
+    strb    r0, [r1]                        @ no transfer error yet
+    ldr     r1, =sd_transfer_end
+    str     r0, [r1]                        @ the SDIO handler has not seen the end of this block
+    ldr     r1, =sd_stop_condition
+    str     r0, [r1]                        @ single block: no CMD12 at the end
+    ldr     r1, =SDIO_BASE
+    str     r0, [r1, #SDIO_DCTRL]           @ data path off (DPSM idle, DMAEN 0)
+    movw    r0, #0x7ff
+    str     r0, [r1, #SDIO_ICR]             @ every static flag of the last transfer cleared (bits 0..10)
+    movs    r2, #32                         @ at most 32 words (the receive FIFO's depth)
+1:  ldr     r0, [r1, #SDIO_STA]
+    tst     r0, #0x200000                   @ RXDAVL: a word left in the receive FIFO by an errored block
+    beq     2f
+    ldr     r0, [r1, #SDIO_FIFO]            @ read and dropped
+    subs    r2, r2, #1
+    bne     1b
+2:  ldr     r0, =sd_card_type
+    ldr     r0, [r0]
+    cmp     r0, #2                          @ SDHC / SDXC: block size 512 and a block number as the address
+    bne     3f
+    mov.w   r6, #0x200
+    lsrs    r4, r4, #9
+    orr.w   r4, r4, r5, lsl #23
+    lsrs    r5, r5, #9
+3:  uxth    r6, r6
+    movw    r0, #0x32a                      @ interrupts DCRCFAIL, DTIMEOUT, DATAEND, RXOVERR, STBITERR
+    movs    r1, #1
+    bl      sdio_it_config
+    movs    r0, #1
+    bl      sdio_dma_cmd                    @ DMAEN (sdio_data_config below keeps bit 3)
+    movs    r1, r6
+    movs    r0, r7
+    bl      sd_dma_start_rx                 @ DMA2 channel 4: SDIO FIFO -> buffer, block size / 4 words, enabled
+    ldr     r0, =sdio_cmd_struct            @ CMD16 SET_BLOCKLEN, argument = block size
+    str     r6, [r0]                        @ Argument
+    movs    r1, #0x10
+    str     r1, [r0, #4]                    @ CmdIndex 16
+    movs    r1, #0x40
+    str     r1, [r0, #8]                    @ Response short
+    movs    r1, #0
+    str     r1, [r0, #0xc]                  @ Wait none
+    mov.w   r1, #0x400
+    str     r1, [r0, #0x10]                 @ CPSM enabled
+    bl      sdio_send_command
+    movs    r0, #0x10
+    movs    r1, #0xc5                       @ after a good answer clear the command flags only
+    bl      sd_cmd_resp1_keep
+    cmp     r0, #0
+    bne     .Lsrb_fail
+    ldr     r0, =sdio_data_struct           @ data path: single block, card to host
+    mov.w   r1, #-1
+    str     r1, [r0]                        @ DataTimeOut 0xFFFFFFFF
+    str     r6, [r0, #4]                    @ DataLength = block size
+    movs    r1, #0x90
+    str     r1, [r0, #8]                    @ DataBlockSize 2^9
+    movs    r1, #2
+    str     r1, [r0, #0xc]                  @ TransferDir card to host
+    movs    r1, #0
+    str     r1, [r0, #0x10]                 @ TransferMode block
+    movs    r1, #1
+    str     r1, [r0, #0x14]                 @ DPSM enabled
+    bl      sdio_data_config
+    ldr     r0, =sdio_cmd_struct            @ CMD17 READ_SINGLE_BLOCK, argument = address (block number on SDHC)
+    str     r4, [r0]                        @ Argument
+    movs    r1, #0x11
+    str     r1, [r0, #4]                    @ CmdIndex 17
+    movs    r1, #0x40
+    str     r1, [r0, #8]                    @ Response short
+    movs    r1, #0
+    str     r1, [r0, #0xc]                  @ Wait none
+    mov.w   r1, #0x400
+    str     r1, [r0, #0x10]                 @ CPSM enabled
+    bl      sdio_send_command
+    movs    r0, #0x11
+    movs    r1, #0xc5                       @ command flags only: the block may already be arriving
+    bl      sd_cmd_resp1_keep
+    cmp     r0, #0
+    beq     .Lsrb_ret                       @ the block comes by DMA; the caller polls CMD13 and the end flags
+.Lsrb_fail:                             @ error answer to CMD16 or CMD17: nothing of this block may start later
+    movs    r4, r0                          @ r4 = SD error code
+    movw    r0, #0x32a
+    movs    r1, #0
+    bl      sdio_it_config                  @ its interrupt sources masked
+    ldr     r1, =SDIO_BASE
+    movs    r0, #0
+    str     r0, [r1, #SDIO_DCTRL]           @ data path off, DMAEN 0
+    movs    r1, #0
+    ldr     r0, =(DMA2_BASE + DMA_CH4_CCR)
+    bl      dma_cmd                         @ DMA2 channel 4 off
+    uxtb    r0, r4                          @ the error code returned
+.Lsrb_ret:
+    pop.w   {r4, r5, r6, r7, r8, pc}
+    .endif
 ENDFUNC sd_read_block
     .ltorg
 
@@ -1616,10 +1729,12 @@ LFUNC sd_write_wait_over
     bx      lr
 ENDFUNC sd_write_wait_over
     .ltorg
+    .endif                                  @ !SD_READ_ONLY (D1: sd_stop_transfer below is in both builds)
 
 @ -----------------------------------------------------------------------------
 @ sd_stop_transfer - CMD12 STOP_TRANSMISSION (ST SD_StopTransfer)
-@ Replaces  : 0x080233BE FUN_080233BE (v2.05), called by sd_wait_write
+@ Replaces  : 0x080233BE FUN_080233BE (v2.05), called by sd_wait_write and (D1) by sd_read_abort (sd/diskio.s), so it is
+@             assembled in the read-only bootloader build too
 @ In        : -
 @ Out       : r0 = SD error code of the R1b answer
 @ Clobbers  : r0-r3, flags (v2.05 regeffects.txt; r4-r11 preserved)
@@ -1654,7 +1769,6 @@ FUNC sd_stop_transfer
     pop     {r4, pc}                        @ 08023400 pop {r4, pc}
 ENDFUNC sd_stop_transfer
     .ltorg
-    .endif                                  @ !SD_READ_ONLY
 
 @ -----------------------------------------------------------------------------
 @ sd_send_status - CMD13 SEND_STATUS (ST SD_SendStatus)
@@ -1697,7 +1811,12 @@ FUNC sd_send_status
     ldr.w   r0, =sdio_cmd_struct            @ 0802344C r0 = &sdio_cmd_struct
     bl      sdio_send_command               @ 08023450 call sdio_send_command
     movs    r0, #0xd                        @ 08023454 r0 = 0xd
-    bl      sd_cmd_resp1_error              @ 08023456 call sd_cmd_resp1_error
+    movs    r1, #0xc5                       @ D1: after the answer clear only the command flags CCRCFAIL CTIMEOUT CMDREND
+                                            @ CMDSENT (0xC5), as sd_find_scr (IMP-34): v2.05's 0x5FF also cleared DATAEND
+                                            @ and DBCKEND of the block the card was sending, before the SDIO handler had
+                                            @ read them (the end wait then ran out; emulator with a deferred IRQ45: 19
+                                            @ such reads in 15 s of logging, on a meter 7 in one 185 KB download)
+    bl      sd_cmd_resp1_keep               @ 08023456 call sd_cmd_resp1_error (v2.05)
     movs    r5, r0                          @ 0802345A r5 = r0
     uxtb    r5, r5                          @ 0802345C r5 = u8(r5)
     cmp     r5, #0                          @ 0802345E compare r5 with 0

@@ -22,6 +22,8 @@
      -> 0x17 before anything is programmed beyond it; a power cut in the middle of a packed transfer -> update mode;
      then a packed transfer works
   B12 packed bootloader update (kind 0x82): as B9
+  B10 also (BW-6, bootloader bl_ble.s): at every rise of the module supply PF15, PD4 is already a GPIO output driving 0
+     (the BLE112 bodge wires PD4 to the module's CTS input)
   6.5.1 (B3, B6, B7, B9): after an update over Bluetooth the release firmware starts with Bluetooth on (the note in
      RTC_BKP1R relayed by the bootloader); after the 30 s timeout start and a card update it stays off
 The data EEPROM must be unchanged after every test.
@@ -34,22 +36,26 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, '..', '..'))
 sys.dont_write_bytecode = True
-sys.path[:0] = [os.path.join(ROOT, 'bootloader', 'tools'), os.path.join(ROOT, 'emulator', 'scripts'),
-                os.path.join(ROOT, 'emulator', 'tools')]
+EMU = os.environ.get('BL_EMU_ROOT', os.path.join(ROOT, 'emulator'))   # the emulator to run (BM-2v: the current one)
+sys.path[:0] = [os.path.join(ROOT, 'bootloader', 'tools'), os.path.join(EMU, 'scripts'), os.path.join(EMU, 'tools')]
 import blimage as B                                   # noqa: E402
 import test_backlight_timer as T                      # noqa: E402
 import test_bt_upload as U                            # noqa: E402
 import btft                                           # noqa: E402
-from diff.fat32 import Volume, fat_date, fat_time     # noqa: E402
+try:
+    from diff.fat32 import Volume, fat_date, fat_time     # noqa: E402  (the emulator of this tree)
+except ImportError:
+    from emu.fat32 import Volume, fat_date, fat_time      # noqa: E402  (the current emulator: moved to emu/)
 from emu.sdcard import format_fat32                   # noqa: E402
 import tempfile                                       # noqa: E402
 
 BUILD = os.path.join(ROOT, 'bootloader', 'build')
 STARTER = open(os.path.join(BUILD, 'starter.bin'), 'rb').read()
 BOOT = open(os.path.join(BUILD, 'bootloader.bin'), 'rb').read()
-IMAGE_PATH = os.path.join(ROOT, 'firmware', 'build', 'EEVBlog.bin')
+IMAGE_PATH = os.environ.get('BL_FW_IMAGE', os.path.join(ROOT, 'firmware', 'build', 'EEVBlog.bin'))
 APP = open(IMAGE_PATH, 'rb').read()
 KIND_FW, KIND_BL = 0, 2
+FW_BT_AT_START = os.environ.get('BL_FW_BT_AT_START', '1') == '1'   # the firmware switches Bluetooth on at every start
 PACKED = 0x80                                         # START kind bit 7: the DATA bytes are the packed stream (B-1.15)
 
 
@@ -144,8 +150,8 @@ def app_running(e):
 
 
 def ble_on(e):
-    """The firmware's Bluetooth switch (RAM 0x2000802B, ble_enable): 1 = on.  The image is a release build
-    (BLE_AT_POWERUP 0), so a plain start leaves it 0."""
+    """The firmware's Bluetooth switch (RAM 0x2000802B, ble_enable): 1 = on.  From F-1.48 (BLE_AT_POWERUP 1) a plain
+    start sets it; older images leave it 0 (run them with BL_FW_BT_AT_START=0)."""
     return T.rd(e, 0x2000802B) == 1
 
 
@@ -177,7 +183,7 @@ class Host:
         got = self.wait(1, timeout)
         return got[0] if got else None
 
-    def transfer(self, data, kind, version=None, cut_after=None, stream=None):
+    def transfer(self, data, kind, version=None, cut_after=None, stream=None, window=2):
         """START, DATA with two packets in flight, END; returns (END answer, seconds of emulated time).  With `stream`
         the DATA packets carry it (packed: kind | PACKED, size and CRC-32 those of `data`)."""
         t0 = T.now(self.e)
@@ -191,7 +197,7 @@ class Host:
         self.packets = len(pkts)
         inflight, n_sent, n_done = 0, 0, 0
         while n_done < len(pkts):
-            while inflight < 2 and n_sent < len(pkts):
+            while inflight < window and n_sent < len(pkts):
                 self.e.usart2.rx_feed(pkts[n_sent])
                 n_sent += 1
                 inflight += 1
@@ -308,8 +314,9 @@ def b5(ee0):
     e.advance(2.0)
     e.command({'dial': 2})
     e.advance(2.0)
-    T.long_press(e, 'PEAK')                          # Bluetooth on in the firmware
-    e.advance(1.0)
+    if not ble_on(e):                                # Bluetooth on in the firmware (on at every start from F-1.48:
+        T.long_press(e, 'PEAK')                      # a long PEAK would switch it off)
+        e.advance(1.0)
     e.usart2.rx_feed(b'\xF4' + b'9191')
     e.advance(2.0)
     T.check('update mode after the request', texts(e) == ('-1AP-', '-1AP-'), repr(texts(e)))
@@ -330,7 +337,8 @@ def b6(ee0):
     T.check('still in update mode after 28 s', texts(e) == ('-1AP-', '-1AP-'), repr(texts(e)))
     e.advance(4.0)
     T.check('the firmware starts after 30 s', app_running(e))
-    T.check('6.5.1: no note (no transfer): Bluetooth off', not ble_on(e))
+    T.check('6.5.1: no note (no transfer): Bluetooth as the firmware starts it (on from F-1.48, BLE_AT_POWERUP 1)',
+            ble_on(e) == FW_BT_AT_START)
 
 
 
@@ -354,7 +362,8 @@ def b7(ee0):
     T.check('flash and firmware mark of the card file', flash(e, 0x08006000, len(new)) == new
             and flash(e, B.FW_MARK, 20) == fw_mark(new))
     T.check('the new firmware runs', app_running(e))
-    T.check('6.5.1: no note after a card update: Bluetooth off', not ble_on(e))
+    T.check('6.5.1: no note after a card update: Bluetooth as the firmware starts it (on from F-1.48)',
+            ble_on(e) == FW_BT_AT_START)
     check_ee(e, ee0)
 
 
@@ -400,7 +409,12 @@ def b9(ee0):
 def b10(ee0):
     print('B10 packed firmware over Bluetooth')
     e = meter(flash_image(mark=False, app=b''))
+    gD = e.gpio['D']
+    at_on = []                                       # PD4 (mode, drive) at each rise of PF15, the module supply
+    e.gpio['F'].on_output(15, lambda p, lv, c: lv == 1 and at_on.append((gD.mode(4), gD.output_level(4))))
     e.advance(2.0)
+    T.check('BW-6: PD4 an output driving 0 before the module supply PF15 rises (bodge CTS wire never floats)',
+            bool(at_on) and all(x == (1, 0) for x in at_on), repr(at_on))
     h = Host(e)
     a, secs = h.transfer(APP, KIND_FW | PACKED, stream=pack_stream(APP))
     T.check('END status 0', a is not None and a[1] == 0, repr(a))

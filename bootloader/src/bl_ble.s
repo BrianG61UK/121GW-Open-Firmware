@@ -3,7 +3,8 @@
 @
 @ Link: the BLE module (BLE112) is supplied through PF15 and talks over USART2 (PD5 TX, PD6 RX, AF7), 19200 baud 8N1,
 @ as in the firmware (firmware/src/ble/usart.s usart2_init_19200_pf15_high: PF15 high before PD5/PD6 become AF7).  The
-@ bootloader runs on MSI 4.194 MHz while the link is open, so the baud divider is the firmware's (bl.inc).  Received
+@ bootloader runs on PLL 32 MHz from the crystal while the link is open (B-1.20, bl_main.s bl_clk_fast; MSI 4.194 MHz
+@ with the firmware's dividers when the PLL does not start), dividers in bl.inc and bl_brr_now.  Received
 @ bytes go to a ring through the USART2 interrupt; the handler and the vector table are in RAM while the link is open,
 @ so the interrupt is taken while a flash operation runs (bl_flash.s).  Answers are sent by polling.
 @
@@ -96,6 +97,26 @@ bl_txt:         .space 5                    @ main display text
     .global bl_reset_due
 bl_reset_due:   .space 1                    @ 1: restart (bl_main.s) once the answer is out
 
+@ BM-2v (B-1.19): the speed of the module.  The firmware F-1.49 hands over its MSITRIM and its USART2 divider at key
+@ 0x91 (RTC_BKP2R / RTC_BKP3R, read by bl_reset); without that the search goes 19200 -> 115200 (two dividers) on errors.
+    .section .bss.bl_spd, "aw", %nobits
+    .balign 4
+    .global bl_bkp2
+    .global bl_bkp3
+bl_bkp2:        .space 4                    @ RTC_BKP2R at the reset (bl_main.s bl_reset)
+bl_bkp3:        .space 4                    @ RTC_BKP3R at the reset
+bl_switch_at:   .space 4                    @ ticks of the last speed switch: errors for SPD_HOLD ticks after it are dropped
+bl_hand_brr:    .space 2                    @ the handed divider (index 0 of the list), 0 = none
+bl_brr_i:       .space 1                    @ index of the divider in use: 0 handed, 1 19200, 2 / 3 115200
+bl_brr_first:   .space 1                    @ first index of the search: 0 with a handover, 1 without
+bl_locked:      .space 1                    @ 1 = a packet with a good CRC-16 came: the speed stays
+bl_rx_err:      .space 1                    @ 1 = a byte with a framing or noise error (set by bl_usart_isr)
+    .global bl_fast
+bl_fast:        .space 1                    @ BM-2v3: 1 = SYSCLK is PLL 32 MHz (bl_main.s bl_clk_fast), 0 = MSI
+    .equ SPD_HOLD,          30              @ 300 ms after a switch: the rest of the packet that caused it is dropped
+    .equ SPD_N,             4               @ dividers in the search: handed, 19200, 115200 (+1.13 %), 115200 (-1.60 %)
+    .equ SR_ERRS,           0x06            @ USART_SR NE (bit 2) | FE (bit 1), RM0038 26.6.1
+
     .section .ramvec, "aw", %nobits         @ vector table in RAM while the link is open (512-byte boundary)
     .balign 512
 bl_ram_vectors: .space VEC_WORDS * 4
@@ -113,14 +134,26 @@ bl_ram_vectors: .space VEC_WORDS * 4
 @ -----------------------------------------------------------------------------
 FUNC bl_ble_on
     push {r4, lr}
-    ldr r0, =(GPIOF_BASE + GPIO_BSRRL)
-    mov r1, #0x8000
-    strh r1, [r0]                           @ PF15 high: BLE module supply (before PD5/PD6 become AF7)
-    @ GPIOD clock on
+    @ GPIOD clock on (first, for PD4 below)
     ldr r0, =RCC_AHBENR
     ldr r1, [r0]
     orr r1, r1, #AHB_GPIOD
     str r1, [r0]
+    @ BW-6 (firmware design.md "BW revised 2"): PD4 push-pull low before the module gets its supply.  On a meter with
+    @ the flow-control bodge PD4 is wired to the BLE112's CTS input, which has no resistor: held low, the module may
+    @ send.  On an unmodified meter PD4 is a no-connect pin.  Direct writes: ODR bit 4 cleared through BSRRH first,
+    @ then MODER4 = 01 (RM0038 7.4.1, 7.4.7); OTYPER4 0 (push-pull) is the reset value.
+    ldr r0, =(GPIOD_BASE + GPIO_BSRRH)
+    movs r1, #0x10
+    strh r1, [r0]                           @ PD4 output level low
+    ldr r0, =GPIOD_BASE
+    ldr r1, [r0, #GPIO_MODER]
+    bic r1, r1, #0x300
+    orr r1, r1, #0x100
+    str r1, [r0, #GPIO_MODER]               @ PD4 output
+    ldr r0, =(GPIOF_BASE + GPIO_BSRRL)
+    mov r1, #0x8000
+    strh r1, [r0]                           @ PF15 high: BLE module supply (before PD5/PD6 become AF7)
     ldr r0, =GPIOD_BASE
     ldr r1, =bl_desc_usart
     bl brd_gpio_init                        @ PD5 TX, PD6 RX: AF7, pull-up (as the firmware)
@@ -155,8 +188,11 @@ FUNC bl_ble_on
     str r1, [r0]                            @ VTOR = the RAM table
     dsb
     isb                                     @ new table in effect before the next instruction
+    movs r0, #0
+    ldr r1, =bl_rx_err
+    strb r0, [r1]                           @ no error seen yet (the speed and its lock are kept: BM-2v R6)
+    bl bl_brr_now                           @ r0 = the divider in use: handed, found, or 19200 at the start
     ldr r4, =USART2_BASE_BL
-    movs r0, #USART_BRR_19200               @ baud divider for MSI 4.194 MHz (bl.inc)
     str r0, [r4, #USART_BRR]
     ldr r0, =CR1_ON
     str r0, [r4, #USART_CR1]                @ UE | RXNEIE | TE | RE: USART on, receive interrupt on
@@ -165,6 +201,170 @@ FUNC bl_ble_on
     str r1, [r0]                            @ IRQ38 (USART2) enabled in the NVIC
     pop {r4, pc}
 ENDFUNC bl_ble_on
+
+@ -----------------------------------------------------------------------------
+@ bl_speed_init - BM-2v H2: take the firmware's speed handover, if there is one
+@ Clobbers : r0-r3, flags
+@ Context  : bl_reset, after bl_bkp / bl_bkp2 / bl_bkp3 are stored and the run clock is MSI
+@ Note     : taken only with the update request in RTC_BKP0R (BKP_MAGIC), the tag "BA" in RTC_BKP2R 31:16, the check word
+@            RTC_BKP3R 31:16 = ~divider and a divider within USART_BRR_MIN..USART_BRR_MAX.
+@            Then MSITRIM (RCC_ICSCR 31:24, cleared by the reset) gets the firmware's trim, which it set by measuring MSI
+@            against the 4 MHz crystal (firmware sys/msical.s), and the search starts at the handed divider.  It is a
+@            start value: the first packet with a good CRC-16 locks the speed (bl_ble_poll), errors before that move on.
+@ -----------------------------------------------------------------------------
+FUNC bl_speed_init
+    ldr r0, =bl_bkp
+    ldr r0, [r0]
+    ldr r1, =BKP_MAGIC
+    cmp r0, r1
+    bne 8f                                  @ no update request from the firmware: no handover
+    ldr r0, =bl_bkp2
+    ldr r0, [r0]                            @ r0 = RTC_BKP2R
+    lsrs r1, r0, #16
+    movw r2, #BKP_SPD_TAG
+    cmp r1, r2
+    bne 8f
+    ldr r1, =bl_bkp3
+    ldr r1, [r1]                            @ r1 = RTC_BKP3R: ~divider << 16 | divider
+    uxth r2, r1                             @ r2 = divider
+    mvns r3, r1
+    lsrs r3, r3, #16                        @ r3 = ~(check word): equals the divider when the word is right
+    cmp r3, r2
+    bne 8f
+    cmp r2, #USART_BRR_MIN
+    blo 8f
+    movw r3, #USART_BRR_MAX
+    cmp r2, r3
+    bhi 8f
+    ubfx r3, r0, #8, #8                     @ r3 = the trim byte the firmware handed over
+    ldr r1, =RCC_ICSCR_MSITRIM_B
+    strb r3, [r1]                           @ MSITRIM = the firmware's trim
+    ldr r1, =bl_hand_brr
+    strh r2, [r1]
+    movs r0, #0                             @ the search starts at the handed divider
+    b 9f
+8:  movs r0, #1                             @ no handover: 19200 first, as every bootloader before B-1.19
+9:  ldr r1, =bl_brr_first
+    strb r0, [r1]
+    ldr r1, =bl_brr_i
+    strb r0, [r1]
+    bx lr
+ENDFUNC bl_speed_init
+
+@ -----------------------------------------------------------------------------
+@ bl_brr_now - the USART2 divider of the search index in use, for the clock in use (bl_fast)
+@ Out      : r0 = divider
+@ Clobbers : r1, flags (not r2, r3: bl_spd_switch relies on it)
+@ Note     : BM-2v3 D3: on PLL 32 MHz the handed divider (an MSI divider of the firmware) only names the module's speed:
+@            up to USART_BRR_HAND_FAST 115200, above it 19200; indices 1..3 from bl_brr_fast (115200 twice: the MSI list's
+@            second 115200 divider has no counterpart on the crystal clock)
+@ -----------------------------------------------------------------------------
+LFUNC bl_brr_now
+    ldr r1, =bl_brr_i
+    ldrb r1, [r1]
+    ldr r0, =bl_fast
+    ldrb r0, [r0]
+    cbnz r0, 2f
+    cbnz r1, 1f
+    ldr r0, =bl_hand_brr
+    ldrh r0, [r0]
+    bx lr
+1:  ldr r0, =bl_brr_list
+    subs r1, r1, #1
+    ldrh r0, [r0, r1, lsl #1]
+    bx lr
+2:  cbnz r1, 3f                             @ 32 MHz
+    ldr r0, =bl_hand_brr
+    ldrh r0, [r0]
+    cmp r0, #USART_BRR_HAND_FAST
+    ite ls
+    movwls r0, #USART_BRR_115K_PLL
+    movwhi r0, #USART_BRR_19200_PLL
+    bx lr
+3:  ldr r0, =bl_brr_fast
+    subs r1, r1, #1
+    ldrh r0, [r0, r1, lsl #1]
+    bx lr
+ENDFUNC bl_brr_now
+
+    .balign 2
+bl_brr_list:    .hword USART_BRR_19200, USART_BRR_115K_A, USART_BRR_115K_B     @ indices 1, 2, 3 on MSI
+bl_brr_fast:    .hword USART_BRR_19200_PLL, USART_BRR_115K_PLL, USART_BRR_115K_PLL @ indices 1, 2, 3 on PLL 32 MHz
+
+@ -----------------------------------------------------------------------------
+@ bl_spd_check - BM-2v H3: move to the next divider while no packet has locked the speed
+@ In       : r0 = now (ticks), r1 = 1 when a packet was bad (CRC-16 wrong, length above MAXPAY), else 0
+@ Out      : r0 = 1 when the speed was switched (the ring and the packet assembly are empty then), else 0
+@ Clobbers : r1-r3, r12, flags
+@ Note     : a byte with FE / NE (bl_rx_err) counts like a bad packet.  For SPD_HOLD ticks after a switch every error
+@            is dropped: the tail of the packet that caused it arrives at the new speed as garbage.
+@ -----------------------------------------------------------------------------
+LFUNC bl_spd_check
+    ldr r2, =bl_rx_err
+    ldrb r3, [r2]
+    orrs r1, r1, r3                         @ r1 = something went wrong
+    movs r3, #0
+    strb r3, [r2]                           @ the error is taken (or dropped)
+    ldr r2, =bl_locked
+    ldrb r2, [r2]
+    cbnz r2, 8f                             @ locked: the speed stays
+    cbz r1, 8f                              @ nothing wrong
+    ldr r2, =bl_switch_at
+    ldr r2, [r2]
+    subs r2, r0, r2
+    cmp r2, #SPD_HOLD
+    blo 8f                                  @ inside the hold after the last switch
+    b bl_spd_switch                         @ tail call: r0 = now
+8:  movs r0, #0
+    bx lr
+ENDFUNC bl_spd_check
+
+@ -----------------------------------------------------------------------------
+@ bl_spd_switch - USART2 to the next divider of the search
+@ In       : r0 = now (ticks)
+@ Out      : r0 = 1
+@ Clobbers : r1-r3, r12, flags
+@ Note     : order (BM-2v R8): wait for TC (an answer still going out ends first; bounded), UE off (RXNEIE off with it:
+@            the interrupt cannot run), BRR, the ring, the packet assembly and the error byte cleared, then UE on.
+@ -----------------------------------------------------------------------------
+LFUNC bl_spd_switch
+    push {r4, lr}
+    mov r4, r0
+    ldr r1, =bl_brr_i
+    ldrb r0, [r1]
+    adds r0, r0, #1
+    cmp r0, #SPD_N
+    blo 1f
+    ldr r2, =bl_brr_first
+    ldrb r0, [r2]                           @ past the end: back to the first divider of the search
+1:  strb r0, [r1]
+    ldr r2, =USART2_BASE_BL
+    movw r3, #0xFFFF                        @ at most 65535 looks at TC (an 11-byte answer at 19200 is 5.7 ms)
+2:  ldr r1, [r2, #USART_SR]
+    tst r1, #SR_TC
+    bne 3f
+    subs r3, r3, #1
+    bne 2b
+3:  movs r1, #0
+    str r1, [r2, #USART_CR1]                @ UE off
+    bl bl_brr_now                           @ r0 = the new divider (keeps r2)
+    str r0, [r2, #USART_BRR]
+    movs r0, #0
+    ldr r1, =bl_rx_head
+    strh r0, [r1]
+    ldr r1, =bl_rx_tail
+    strh r0, [r1]
+    ldr r1, =bl_pos
+    strh r0, [r1]
+    ldr r1, =bl_rx_err
+    strb r0, [r1]
+    ldr r1, =bl_switch_at
+    str r4, [r1]
+    ldr r0, =CR1_ON
+    str r0, [r2, #USART_CR1]                @ UE | RXNEIE | TE | RE again
+    movs r0, #1
+    pop {r4, pc}
+ENDFUNC bl_spd_switch
 
 @ -----------------------------------------------------------------------------
 @ bl_ble_off - USART2 and its interrupt off, the flash vector table again, BLE module supply off (PF15 low)
@@ -314,6 +514,8 @@ ENDFUNC bl_le32
 FUNC bl_ble_poll
     push {r4-r7, lr}
     mov r7, r0                              @ r7 = now (ticks)
+    movs r1, #0                             @ BM-2v H3: a framing / noise error since the last call moves the speed
+    bl bl_spd_check                         @ on (r0 = now; nothing happens once a packet has locked it)
     ldr r6, =bl_pkt                         @ r6 = packet buffer
     ldr r0, =bl_pos                         @ a packet cut short is dropped after GAP_TICKS without a byte
     ldrh r1, [r0]
@@ -368,7 +570,10 @@ FUNC bl_ble_poll
     ldrb r0, [r6, #5]                       @ payload length
     cmp r0, #MAXPAY
     bls 4f
-    movs r5, #0                             @ longer than MAXPAY: drop the packet (r5 = 0)
+    mov r0, r7                              @ longer than MAXPAY: a bad packet for the speed search (BM-2v H3)
+    movs r1, #1
+    bl bl_spd_check
+    movs r5, #0                             @ and drop the packet (r5 = 0)
     b 8f
 4:  adds r0, r0, #8                         @ total bytes = 8 + payload (framing 6, CRC 2)
     cmp r5, r0
@@ -391,8 +596,14 @@ FUNC bl_ble_poll
     movs r0, #1                             @ CRC wrong: resend
     movs r1, #0
     bl bl_answer
+    mov r0, r7                              @ and a bad packet for the speed search (BM-2v H3; the switch waits for
+    movs r1, #1                             @ the answer's last bit, TC)
+    bl bl_spd_check
     b 9f
-5:  bl bl_packet                            @ valid packet: execute
+5:  ldr r0, =bl_locked                      @ BM-2v: a good CRC-16 locks the speed in use
+    movs r1, #1
+    strb r1, [r0]
+    bl bl_packet                            @ valid packet: execute
     b 9f
 8:  ldr r1, =bl_pos
     strh r5, [r1]                           @ save the assembly position, take the next byte
@@ -1080,7 +1291,12 @@ FUNC bl_usart_isr
     ldr r0, 7f                              @ USART2 base
     ldr r1, [r0, #USART_SR]                 @ r1 = SR
     ldr r2, [r0, #USART_DR]                 @ r2 = DR; reading SR then DR clears RXNE and an overrun
-    tst r1, #SR_RXNE
+    tst r1, #SR_ERRS                        @ BM-2v: framing or noise error: the sticky byte for the speed search
+    beq 1f                                  @ (SR then DR also clears FE / NE, RM0038 26.6.1)
+    ldr r3, 11f
+    movs r0, #1
+    strb r0, [r3]                           @ bl_rx_err = 1
+1:  tst r1, #SR_RXNE
     beq 2f                                  @ no received byte: leave
     ldr r0, 8f                              @ bl_rx_head
     ldrh r1, [r0]                           @ r1 = head
@@ -1100,4 +1316,5 @@ FUNC bl_usart_isr
 8:  .word bl_rx_head
 9:  .word bl_rx_tail
 10: .word bl_ring
+11: .word bl_rx_err
 ENDFUNC bl_usart_isr

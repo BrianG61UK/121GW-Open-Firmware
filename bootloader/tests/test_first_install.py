@@ -12,8 +12,9 @@ project's firmware (firmware/build/EEVBlog.bin, `make` in firmware/).  The insta
   I3 battery 6.0 V: END status 0, the meter restarts, the starter installs the bootloader from slot A, the firmware
      runs again; flash: starter, bootloader, mark, firmware mark of the running firmware, control records INSTALL,
      TRIAL, OK; the data EEPROM is unchanged; no safety violation
-  I4 Bluetooth on after the restart (IMP-53); a second install: END status 0x17 ("LdE 7"), nothing written
-  I5 key code 0x92 answered with the bootloader version, 0x91 restarts into the bootloader's update mode
+  I4 Bluetooth on after the restart (IMP-53); a second install (F-1.49): a bootloader update into slot B, records
+     INSTALL B, TRIAL A, OK, mark 1.2.0, starter and firmware mark unchanged
+  I5 key code 0x92 answered with the bootloader version (B-120), 0x91 restarts into the bootloader's update mode
 """
 import os
 import struct
@@ -23,18 +24,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, '..', '..'))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(ROOT, 'bootloader', 'tools'))
-sys.path.insert(0, os.path.join(ROOT, 'emulator', 'scripts'))
-sys.path.insert(0, os.path.join(ROOT, 'emulator', 'tools'))
+EMU = os.environ.get('BL_EMU_ROOT', os.path.join(ROOT, 'emulator'))   # the emulator to run (BM-2v: the current one)
+sys.path.insert(0, os.path.join(EMU, 'scripts'))
+sys.path.insert(0, os.path.join(EMU, 'tools'))
 import blimage as B                                   # noqa: E402
 import test_backlight_timer as T                      # noqa: E402
 import test_bt_upload as U                            # noqa: E402
 import btft                                           # noqa: E402
 import zlib                                           # noqa: E402
 
-IMAGE = os.path.join(ROOT, 'firmware', 'build', 'EEVBlog.bin')
+IMAGE = os.environ.get('BL_FW_IMAGE', os.path.join(ROOT, 'firmware', 'build', 'EEVBlog.bin'))
 STARTER = open(os.path.join(ROOT, 'bootloader', 'build', 'starter.bin'), 'rb').read()
 INPUTS = os.path.normpath(os.path.join(ROOT, '..', '..', '121gw-re', 'inputs', 'binaries'))
 DEFAULT_BL = [os.path.join(INPUTS, 'dump_2026-11-04_bootloader.bin'), os.path.join(INPUTS, 'bootloader.bin')]
+
+UPDATE_VER = 0x00010200                               # I4: the version of the update
 
 # the bootloader of this build (make in bootloader/)
 PASS = open(os.path.join(ROOT, 'bootloader', 'build', 'bootloader.bin'), 'rb').read()
@@ -122,17 +126,30 @@ def run(bl_path):
     s = e.snapshot()
     T.check('no safety violation', not s['safety'], repr(s['safety']))
 
-    print('I4 a second install is refused')
+    print('I4 a second install is a bootloader update (F-1.49, owner 2026-12-23): the slot not holding the running one')
     T.check('Bluetooth on after the restart (IMP-53: RTC_BKP1R note, firmware ble/blcmd.s blcmd_bt_note_read)',
             _bt_on(e), 'USART2 CR1 %08X' % _usart2_cr1(e))
     _open_page(e)
     link = U.Link(e)
-    before = flash(e, 0x08000000, 0x60000)
-    a = send_install(link, data)
-    e.advance(0.3)
-    T.check('END status 0x17, "LdE 7"', a is not None and a[1] == 0x17 and T.sub_text(e) == 'LDE 7',
-            '%r sub %r' % (a, T.sub_text(e)))
-    T.check('nothing written', flash(e, 0x08000000, 0x60000) == before)
+    starter0, fwmark0 = flash(e, 0x08000000, 0x400), flash(e, B.FW_MARK, 0x100)
+    a = send_install(link, B.install(STARTER, PASS, UPDATE_VER))
+    T.check('END status 0', a is not None and a[1] == 0, repr(a))
+    e.advance(4.0)
+    recs = []
+    area = flash(e, B.CTL_BASE, B.CTL_END - B.CTL_BASE)
+    for off in range(0, len(area), 16):
+        if not any(area[off:off + 16]):
+            break
+        recs.append(struct.unpack_from('<III', area, off)[1:])
+    T.check('control records INSTALL slot B, TRIAL slot A, OK',
+            recs == [(B.CMD_INSTALL, B.SLOT_B), (B.CMD_TRIAL, B.SLOT_A), (B.CMD_OK, 0)], repr(recs))
+    T.check('bootloader mark: the new version', B.parse_header(flash(e, B.MARK, 20)) == (len(PASS), B.crc32(PASS),
+                                                                                         UPDATE_VER))
+    T.check('starter and firmware mark unchanged', flash(e, 0x08000000, 0x400) == starter0
+            and flash(e, B.FW_MARK, 0x100) == fwmark0)
+    T.check('the firmware runs again', firmware_running(e))
+    T.check('data EEPROM unchanged (calibration, serial, settings)', bytes(e.m.eeprom) == ee0)
+    _open_page(e)
 
     print('I5 bootloader version and update-mode request (key codes 0x92, 0x91)')
     T.press(e, 'SETUP', gap=0.6)                     # leave the page Ld: the key / clock parser has the link again
@@ -141,9 +158,9 @@ def run(bl_path):
     e.usart2.rx_feed(b'\xF4' + b'9292')
     e.advance(1.0)
     got = bytes(e.ble_rx[n0:])
-    want = b'\xF7B-100'
-    want += bytes([0xF7 ^ 0x42 ^ 0x2D ^ 0x31 ^ 0x30 ^ 0x30])
-    T.check('0x92 answered F7 "B-100" (bootloader 1.0.0)', want in got, got.hex())
+    want = b'\xF7B-120'
+    want += bytes([0xF7 ^ 0x42 ^ 0x2D ^ 0x31 ^ 0x32 ^ 0x30])
+    T.check('0x92 answered F7 "B-120" (bootloader 1.2.0, from I4)', want in got, got.hex())
     seen = []
     orig = e.system_reset
 

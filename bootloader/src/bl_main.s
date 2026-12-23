@@ -31,6 +31,7 @@
     .equ RESET_OFF_TICKS,   4               @ BLE module off before the reset of bl_sysreset: 30..40 ms (10 ms ticks)
     .equ AHB_GPIOE,         0x00000010      @ RCC_AHBENR bit 4: GPIOE clock (hw.inc RCC_AHBENR_GPIO_ALL: A, B, C, D, E, H, F, G)
     .equ AHB_GPIOF,         0x00000040      @ RCC_AHBENR bit 6: GPIOF clock
+    .equ AHB_GPIOD,         0x00000008      @ RCC_AHBENR bit 3: GPIOD clock (BW-6, PD4 below)
     .equ NVIC_ISER1,        0xE000E104
     .equ NVIC_ICER0,        0xE000E180
     .equ IRQ45_53_BITS,     0x00202000      @ IRQ45 (SDIO) bit 13, IRQ53 (DMA2 channel 4) bit 21 of ISER1
@@ -62,7 +63,8 @@ bl_vectors:
     .section .bss.bl_main, "aw", %nobits
     .balign 4
 bl_ticks:       .space 4                    @ 10 ms ticks (SysTick COUNTFLAG, polled)
-bl_bkp:         .space 4                    @ RTC_BKP0R at the start
+    .global bl_bkp
+bl_bkp:         .space 4                    @ RTC_BKP0R at the start (also read by bl_ble.s bl_speed_init)
 bl_bkp1:        .space 4                    @ RTC_BKP1R at the start (6.5.1); cleared by bl_update
 bl_idle:        .space 4                    @ tick of the last activity
 bl_done_tick:   .space 4
@@ -96,11 +98,22 @@ bl_reset:
     @ PE9 / PD1 / PF15 / PF6 / PE12); PD1 is not touched (bl_gpio_seq does not touch it either).  bl_gpio_init keeps
     @ ODR, so bl_gpio_seq later changes none of these levels.  OTYPER (push-pull) and PUPDR (none) keep their reset
     @ values, as bl_gpio_seq sets them.  r0 and r1 only: r4 / r5 are set below.
+    @ BW-6 (firmware design.md "BW revised 2"): PD4 push-pull low before PF15 rises.  On a meter with the BLE112
+    @ flow-control bodge PD4 drives the module's CTS input, which has no resistor; held low, the module may send.
+    @ On an unmodified meter PD4 is a no-connect pin.  ODR bit 4 cleared (BSRRH), then MODER4 = 01 (RM0038 7.4.1,
+    @ 7.4.7); OTYPER4 push-pull is the reset value.  PD4 stays so until bl_ble_on or the firmware's usart2_init.
     ldr r0, =RCC_AHBENR
     ldr r1, [r0]
-    orr r1, r1, #(AHB_GPIOE | AHB_GPIOF)
-    str r1, [r0]                            @ GPIOE / GPIOF clocks (sys_clock_select sets them again: read-modify-write)
+    orr r1, r1, #(AHB_GPIOD | AHB_GPIOE | AHB_GPIOF)
+    str r1, [r0]                            @ GPIOD / GPIOE / GPIOF clocks (sys_clock_select sets them again: read-modify-write)
     dsb
+    ldr r0, =GPIOD_BASE
+    movs r1, #0x10
+    strh r1, [r0, #GPIO_BSRRH]              @ PD4 output level low
+    ldr r1, [r0, #GPIO_MODER]
+    bic r1, r1, #0x300
+    orr r1, r1, #0x100
+    str r1, [r0, #GPIO_MODER]               @ PD4 output
     ldr r0, =GPIOE_BASE
     ldr r1, [r0, #GPIO_OSPEEDR]
     bic r1, r1, #0x000C0000
@@ -141,6 +154,10 @@ bl_reset:
     ldr r4, [r0]
     ldr r0, =RTC_BKP1R                      @ 6.5.1: the note "Bluetooth update ended", read before the same reset
     ldr r5, [r0]
+    ldr r0, =RTC_BKP2R                      @ BM-2v: the firmware's speed handover (MSITRIM, divider), same reason
+    ldr r6, [r0]
+    ldr r0, =RTC_BKP3R
+    ldr r7, [r0]
     ldr r0, =0x20000000                     @ RAM below the stack: zero (the SD driver's variables start at 0 as in the
     ldr r1, =__bss_end                      @ firmware), then the RAM code
     movs r2, #0
@@ -151,6 +168,10 @@ bl_reset:
     str r4, [r0]
     ldr r0, =bl_bkp1
     str r5, [r0]
+    ldr r0, =bl_bkp2
+    str r6, [r0]
+    ldr r0, =bl_bkp3
+    str r7, [r0]
     ldr r0, =__ram_lma
     ldr r1, =__ram_vma
     ldr r2, =__ram_lma_end
@@ -162,6 +183,7 @@ bl_reset:
 3:  bl sys_clock_preinit                    @ as the firmware's start: HSE x12 /3 PLL if HSE starts
     movs r0, #0
     bl sys_clock_select                     @ run clock MSI 4.194 MHz, GPIO clocks on
+    bl bl_speed_init                        @ BM-2v: MSITRIM and the start divider from the firmware's handover
     bl bl_gpio_config
     bl bl_lcd_init
     bl bl_lcd_all_on
@@ -183,10 +205,13 @@ bl_reset:
 
 @ -----------------------------------------------------------------------------
 @ bl_start_app - start the firmware: SysTick off, interrupts of the bootloader off, MSP and reset vector from 0x08006000
+@ Note : BM-2v3 D2: the firmware starts on MSI on every way out (update mode ran on PLL 32 MHz; from the reset path a
+@        second sys_clock_select(0), as the card path already did)
 @ -----------------------------------------------------------------------------
     .thumb_func
 bl_start_app:
-    ldr r0, =bl_bkp1                        @ 6.5.1: relay the note of a finished Bluetooth update to the firmware
+    bl bl_clk_run                           @ run clock MSI, SysTick reload for it
+    ldr r0, =bl_bkp1                       @ 6.5.1: relay the note of a finished Bluetooth update to the firmware
     ldr r0, [r0]                            @ (the RTC domain reset of bl_lcd_init cleared RTC_BKP1R)
     ldr r1, =BKP_BT_MAGIC
     cmp r0, r1
@@ -223,8 +248,8 @@ bl_update:
     ldr r0, =NVIC_ISER1                     @ the SD driver's interrupts (card update)
     ldr r1, =IRQ45_53_BITS
     str r1, [r0]
-    ldr r0, =SYST_RVR                       @ SysTick: 10 ms on the run clock, polled
-    ldr r1, =TICK_RELOAD
+    ldr r0, =SYST_RVR                       @ SysTick: 10 ms on MSI, polled (bl_clk_fast / bl_clk_run set the reload
+    ldr r1, =TICK_RELOAD                    @ of the clock they choose)
     str r1, [r0]
     ldr r0, =SYST_CVR
     movs r1, #0
@@ -234,6 +259,7 @@ bl_update:
     str r1, [r0]
 .Lu_show:
     bl bl_show_iap
+    bl bl_clk_fast                          @ BM-2v3 D1: PLL 32 MHz while the module is on (from MSI: reset, card end)
     bl bl_ble_on
     movs r6, #1                             @ r6 = BLE module on
     bl bl_now
@@ -271,6 +297,7 @@ bl_update:
     cmp r0, #KEY_ALL
     beq 3f                                  @ no key
     cbnz r6, 3f
+    bl bl_clk_fast                          @ BM-2v3 C3: PLL 32 MHz again (bl_clk_run at the module's 10 min off)
     bl bl_ble_on                            @ any key switches the BLE module on again
     movs r6, #1
     ldr r1, =bl_idle
@@ -291,6 +318,7 @@ bl_update:
     cmp r5, r0
     blo .Lu_loop
     bl bl_ble_off                           @ no valid firmware, 10 min without a packet: BLE module off
+    bl bl_clk_run                           @ BM-2v3 C3: MSI while the module is off
     movs r6, #0
     b .Lu_loop
 .Lu_card:
@@ -306,6 +334,7 @@ bl_update:
     cbz r6, 6f
     bl bl_ble_off
 6:  movs r6, #0
+    bl bl_clk_run                           @ BM-2v3 C1: MSI first, the card update's sys_clock_select(1) starts there
     bl bl_card_update
     mov r7, r0
     bl bl_now                               @ the result for 2 s
@@ -351,6 +380,51 @@ LFUNC bl_now
     str r0, [r1]
     bx lr
 ENDFUNC bl_now
+
+@ -----------------------------------------------------------------------------
+@ bl_clk_fast - BM-2v3 D1: SYSCLK = PLL 32 MHz from the crystal (the card-session clock, firmware sys_pll_session)
+@ In       : SYSCLK = MSI (sys_pll_session switches the PLL off first, which RM0038 6.3.1 does not allow while the PLL
+@            is SYSCLK; every caller comes from MSI: reset, the card update's end, bl_clk_run at the module's off)
+@ Out      : bl_fast = 1 and SysTick 10 ms at 32 MHz when RCC_CFGR.SWS = PLL; else back to MSI as bl_clk_run (no HSE,
+@            VOS not Range 1, or a step timed out: sys_clock_select(1) then leaves HSE 4 MHz, clock.s .Lscs_sd)
+@ Clobbers : r0-r3, r12, flags
+@ -----------------------------------------------------------------------------
+LFUNC bl_clk_fast
+    push {r4, lr}
+    movs r0, #1
+    bl sys_clock_select
+    ldr r0, =RCC_CFGR
+    ldr r0, [r0]
+    and r0, r0, #RCC_CFGR_SWS_MASK
+    cmp r0, #RCC_CFGR_SWS_PLL
+    bne 1f
+    movs r1, #1
+    ldr r2, =TICK_RELOAD_PLL
+    b .Lclk_set
+1:  pop {r4, lr}
+    b bl_clk_run                            @ tail call
+ENDFUNC bl_clk_fast
+
+@ -----------------------------------------------------------------------------
+@ bl_clk_run - BM-2v3 D2: SYSCLK = MSI 4.194 MHz (sys_clock_select(0)), bl_fast = 0, SysTick 10 ms at MSI
+@ Clobbers : r0-r3, r12, flags
+@ Note     : SYST_CVR = 0 after the reload (critique C2): the count of the old clock does not run out on the new one
+@ -----------------------------------------------------------------------------
+LFUNC bl_clk_run
+    push {r4, lr}
+    movs r0, #0
+    bl sys_clock_select
+    movs r1, #0
+    ldr r2, =TICK_RELOAD
+.Lclk_set:                                  @ r1 = bl_fast, r2 = SysTick reload; {r4, lr} on the stack
+    ldr r0, =bl_fast
+    strb r1, [r0]
+    ldr r0, =SYST_RVR
+    str r2, [r0]
+    movs r1, #0
+    str r1, [r0, #(SYST_CVR - SYST_RVR)]
+    pop {r4, pc}
+ENDFUNC bl_clk_run
 
 @ -----------------------------------------------------------------------------
 @ bl_bt_note - RTC_BKP1R = BKP_BT_MAGIC (DESIGN.md 6.5.1): PWR_CR DBP set (write access to the RTC domain; PWREN is

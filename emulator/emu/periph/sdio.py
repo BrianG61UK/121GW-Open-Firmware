@@ -630,6 +630,9 @@ class SDIO(Periph):
                 return
             payload = plan.register
         else:
+            if blk == 0 and not card.multi and card.faults.get('read_stall', 0) > 0:   # test fault (emu/sdcard.py
+                card.faults['read_stall'] -= 1              # SDCard.faults): nothing is sent, the card stays in the
+                return                                      # data state until CMD12 or CMD0
             payload = card.read_block()
             if payload is None:                             # past the end of the card: the card waits for CMD12
                 return
