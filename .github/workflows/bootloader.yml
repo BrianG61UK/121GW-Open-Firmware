@@ -52,9 +52,12 @@ jobs:
     name: Bootloader test ${{ matrix.script }}
     if: github.ref_type != 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # B-1.20 runs update mode at 32 MHz (was 4.19 MHz): the emulator runs 7.6 times the cycles for each emulated
+    # second.  Run 51422342484: B3 took 23 min for 98.5 s emulated (run 48236428003, B-1.17: 2.5 min for 100.1 s);
+    # B4 B1 B2 20 min; B3 B10 passed the old 38 min limit in B10
+    timeout-minutes: 80
     env:
-      EMU_TEST_WALL_S: '2280'
+      EMU_TEST_WALL_S: '4500'
       # the firmware built on this branch (firmware/, F-1.22) leaves Bluetooth off at a plain start; Bluetooth on at
       # every start comes with F-1.48 (test_bootloader.py ble_on)
       BL_FW_BT_AT_START: '0'
