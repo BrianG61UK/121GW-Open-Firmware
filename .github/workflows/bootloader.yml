@@ -55,6 +55,9 @@ jobs:
     timeout-minutes: 40
     env:
       EMU_TEST_WALL_S: '2280'
+      # the firmware built on this branch (firmware/, F-1.22) leaves Bluetooth off at a plain start; Bluetooth on at
+      # every start comes with F-1.48 (test_bootloader.py ble_on)
+      BL_FW_BT_AT_START: '0'
     strategy:
       fail-fast: false
       matrix:
