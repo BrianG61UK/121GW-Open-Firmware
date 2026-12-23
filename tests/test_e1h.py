@@ -269,10 +269,11 @@ class LinkPartialWatch(unittest.TestCase):
         self.assertEqual(len(self.L.l2.buf), 0)            # no old bytes left
         self.assertEqual(self.L.l2.stats['lost'], 1)       # the missing block, by its sequence gap
 
-    def test_10_block_split_04_s_decodes_without_a_count(self):
+    def test_10_block_split_under_quiet_decodes_without_a_count(self):
         a, _ = self.stream(1, 0)
         self.rx(a[:50])
-        time.sleep(0.4)
+        time.sleep(QUIET - 0.4)                            # 0.1 s: well under L2_QUIET also on a loaded CI runner (0.4 s
+                                                           # failed on the macOS x86_64 runner 2026-12-23, run 51412503243)
         self.rx(a[50:])
         self.assertEqual(self.answers(), [card.answer_packet(1, card.ST_OK, 0, b'x' * 40)])
         self.assertEqual((self.L.l2.stats['lost'], self.L.l2.stats['partial']), (0, 0))
