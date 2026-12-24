@@ -1192,6 +1192,20 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
 - Emulator: `test_module_settings.py` S1..S12 (the records of each case, the switch-on, 0xBD in both builds, the run
   counter), `test_ble_ours.py` O1 / O3 updated (a good 115200 record; the mark alone).
 
+### 2.53 No received command frame lost or torn (RQ-1, OF-81, F-1.52, both builds)
+- v2.05 kept one received frame: a second one before the main loop took the first overwrote it or tore it, and a
+  second key frame within 10 ms replaced the first key code (ORIGINAL_FIRMWARE_ISSUES OF-81).
+- Now each complete frame goes into a queue of eight slots (seven frames wait at most; a frame arriving while seven
+  wait is dropped).  The USART2 handler writes only the newest slot and moves `rxq_tail` after the copy; the main loop
+  (step 11, `fn_0800C332`) takes the oldest into `ble_cmd_buf` and moves `rxq_head` after the copy, one frame per
+  pass and none while a remote key still waits for the key step.  No interrupt is masked for it.  Bluetooth off
+  (`ble_link_reset`) empties the queue.
+- RAM: `rxq_head`, `rxq_tail`, `rxq_len` (8), `rxq_buf` (8 x 20) in `.bss_port.ble`; calibration, serial and options
+  stay in the v2.05 RAM below 0x200080FC; no EEPROM access.
+- The apps need no change: they wait for the echo of each command, which stays as it was.
+- Emulator: `test_rx_queue.py` Q1..Q5 (two, a key and a clock, seven, and one and a half frames back to back; the
+  queue empty after Bluetooth off and on); `test_link2.py` L5 sends its two frames back to back again.
+
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|
 | 0x00F | 2.8 thermocouple | 0 K, 1 J, 2 T, 3 N, 4 R, 5 S | K | 0x00C..0x00E rotary memory | approved, implemented |

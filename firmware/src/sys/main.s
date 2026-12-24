@@ -265,10 +265,18 @@ FUNC sys_main
 .Lmain_step11:
     bl bft_poll                             @ IMP-28: Bluetooth file transfer while the SETUP page Ld is shown
     bl hb_service                           @ IMP-56: the link watch switches the module off and on (ble/heartbeat.s)
-    @ step 11: BLE command received
-    ldr r0, =v_20008030
+    @ step 11: BLE command received.  RQ-1 (F-1.52): one frame of the queue per pass (v2.05 tested ble_rx_ready
+    @ 0x20008030), and none while a remote key still waits for step 4 (key_remote_ev 0x20008069, cleared by
+    @ fn_08014AE6 under the 10 ms flag): a second key frame would overwrite the first one's code
+    ldr r0, =v_20008069
     ldrb r0, [r0]
-    cbz r0, .Lmain_step12
+    cbnz r0, .Lmain_step12                  @ a remote key is still waiting
+    ldr r0, =rxq_head
+    ldrb r0, [r0]
+    ldr r1, =rxq_tail
+    ldrb r1, [r1]
+    cmp r0, r1
+    beq .Lmain_step12                       @ no frame waiting
     bl fn_0800C332                          @ 0x08024D56
 .Lmain_step12:
     bl l2_step                              @ IMP-62: link 2 builds its next block (after the command step: an echo

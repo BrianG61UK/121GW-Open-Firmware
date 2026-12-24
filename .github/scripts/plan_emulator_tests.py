@@ -77,6 +77,7 @@ SCRIPTS = {
     'test_heartbeat.py': CAREFUL,
     'test_power_pairs.py': ['firmware/src/cal/', 'firmware/src/pwr/', 'firmware/src/ui/'],
     'test_link2.py': CAREFUL,
+    'test_rx_queue.py': CAREFUL + ['firmware/src/sys/main.s', 'firmware/src/key/', 'emulator/scripts/test_rx_queue.py'],
     # the idle gap after each byte to the Bluetooth module (E1g, F-1.46): TIM10 one-shot, TXE / TC interrupts
     'test_ble_gap.py': VERSION + BT + ['emulator/scripts/test_ble_gap.py'],
     # BLE112 bodge (BW-2, BW-3): USART2 RTS / CTS, the CTS stall guard, the drain before a clock switch, the CC2540

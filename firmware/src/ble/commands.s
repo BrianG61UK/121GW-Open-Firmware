@@ -16,11 +16,9 @@
     .include "config.inc"
 
 @ Module-local names of v2.05 RAM variables (address = the v_XXXXXXXX symbol of ram_v205.inc)
-    .equ ble_rx_buf,            v_20007B80   @ USART2 receive buffer (up to 20 bytes)
     .equ ble_cmd_buf,           v_20007B94   @ copy of a received command frame
     .equ ble_enable,            v_2000802B   @ BLE / serial transfer enabled (long PEAK)
     .equ ble_rx_len,            v_2000802F   @ length of the last complete frame
-    .equ ble_rx_ready,          v_20008030   @ a complete command frame is waiting
     .equ ble_clock_set,         v_20008033   @ set-clock frame applied since the BT toggle (written only; IMP-31)
     .equ ble_clock_bad,         v_20008034   @ last set-clock frame failed its checksum (write only)
     .equ ble_key_remote_req,    v_20008069   @ remote key request pending
@@ -106,12 +104,13 @@ ENDFUNC fn_0800C308
 @ In       : -
 @ Out      : -
 @ Clobbers : r0-r3, r12, flags (AAPCS)
-@ Context  : main only (loop step 11, flag ble_rx_ready)
-@ RAM      : reads ble_rx_buf, ble_rx_len; writes ble_clock_bad, ble_clock_set, ble_cmd_buf, ble_day, ble_hour,
-@            ble_key_remote_code, ble_key_remote_req, ble_minute, ble_month, ble_rx_ready, ble_second, ble_year,
+@ Context  : main only (loop step 11, called when rxq_head != rxq_tail and no remote key waits, RQ-1)
+@ RAM      : reads rxq_buf, rxq_len, rxq_head; writes rxq_head, ble_rx_len, ble_clock_bad, ble_clock_set, ble_cmd_buf,
+@            ble_day, ble_hour, ble_key_remote_code, ble_key_remote_req, ble_minute, ble_month, ble_second, ble_year,
 @            xd_bad_frames (xd_inc)
 @ Spec     : analysis/ble_packet.md 6
-@ Note     : Clears ble_rx_ready, copies the ble_rx_len received bytes to ble_cmd_buf, then: 0xF8 frame: decodes 7 hex
+@ Note     : Takes the oldest frame of the queue into ble_cmd_buf and its length into ble_rx_len (RQ-1; v2.05 cleared
+@            ble_rx_ready and copied ble_rx_buf), then: 0xF8 frame: decodes 7 hex
 @            pairs (offsets 1, 3, ..., 13), checks v6 == v0 ^ ... ^ v5, echoes the frame, and applies v0..v5 to
 @            rtc_year .. rtc_second and the NJU6350 (fn_0801016C) every time (IMP-31; v2.05 only while ble_clock_set
 @            is 0) and sets ble_clock_set; a failed
@@ -128,27 +127,28 @@ ENDFUNC fn_0800C308
 @ -----------------------------------------------------------------------------
 FUNC fn_0800C332
     push {r3, r4, r5, r6, r7, r8, r9, r10, r11, lr} @ 0800C332
-    movs r0, #0x0                           @ 0800C336
-    ldr.w r1, =ble_rx_ready                 @ 0800C338
-    strb r0, [r1, #0x0]                     @ 0800C33C  ble_rx_ready = 0
-    movs r0, #0x0                           @ 0800C33E
-    mov r10, r0                             @ 0800C340
-.L0800C342:  @ reached from 0800C36C b
-    mov r0, r10                             @ 0800C342
-    ldr.w r1, =ble_rx_len                   @ 0800C344
-    ldrb r1, [r1, #0x0]                     @ 0800C348  r1 = ble_rx_len
-    uxtb r0, r0                             @ 0800C34A
-    cmp r0, r1                              @ 0800C34C  compare r0 with ble_rx_len
-    bcs .L0800C36E                          @ 0800C34E  if r0 >=u ble_rx_len
-    ldr.w r0, =ble_rx_buf                   @ 0800C350
-    uxtb r10, r10                           @ 0800C354
-    ldrb r0, [r0, r10]                      @ 0800C358  r0 = ble_rx_buf[r10]
-    ldr.w r1, =ble_cmd_buf                  @ 0800C35C
-    uxtb r10, r10                           @ 0800C360
-    strb r0, [r1, r10]                      @ 0800C364  ble_cmd_buf[r10] = r0
-    adds r10, r10, #0x1                     @ 0800C368  r10 = r10 + 1
-    b .L0800C342                            @ 0800C36C
-.L0800C36E:  @ reached from 0800C34E bcs (r0 >=u ble_rx_len)
+    @ RQ-1 (F-1.52): the oldest frame of the queue (ble/usart.s rxq_*) is copied to ble_cmd_buf and its length to
+    @ ble_rx_len; v2.05 (0x0800C336..0x0800C36C) cleared ble_rx_ready and copied ble_rx_buf, which the next frame could
+    @ already be overwriting.  The caller (sys/main.s step 11) calls only with head != tail.  No interrupt mask: the
+    @ USART2 handler never writes slot head while head != tail, and head moves on only after the copy.
+    ldr r0, =rxq_head
+    ldrb r2, [r0]                           @ r2 = head
+    ldr r1, =rxq_len
+    ldrb r3, [r1, r2]                       @ r3 = length of the frame (5, 15 or 8..12, never 0)
+    ldr r1, =ble_rx_len
+    strb r3, [r1]                           @ ble_rx_len = length (main is its only writer now)
+    ldr r1, =rxq_buf
+    movs r4, #RXQ_SLOT
+    mla r1, r2, r4, r1                      @ r1 = slot head
+    ldr r4, =ble_cmd_buf
+1:  subs r3, r3, #1
+    ldrb r12, [r1, r3]
+    strb r12, [r4, r3]                      @ ble_cmd_buf[i] = slot[i], i = length - 1 .. 0
+    bne 1b
+    adds r2, r2, #1
+    and r2, r2, #(RXQ_SLOTS - 1)
+    strb r2, [r0]                           @ head moves on: the slot is free for the handler
+.L0800C36E:  @ v2.05: reached from 0800C34E bcs (the copy done)
     ldr.w r0, =ble_cmd_buf                  @ 0800C36E
     ldrb r0, [r0, #0x0]                     @ 0800C372  r0 = ble_cmd_buf
     cmp r0, #0xB5

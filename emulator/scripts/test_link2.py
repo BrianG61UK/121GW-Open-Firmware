@@ -310,9 +310,8 @@ def run_tests(image):
     T.check('L4: the readings unchanged', d4.readings == got, '%d vs %d' % (len(d4.readings), len(got)))
 
     print('L5 pace')
-    el.usart2.rx_feed(C.key_frame(0x9C))
-    el.advance(0.5)                     # the meter holds one received frame (ble_rx_buf, ble_rx_ready): 0xAE right
-    el.usart2.rx_feed(C.key_frame(0xAE))   # behind 0x9C overwrote it before the main loop took it (run 51412474446)
+    el.usart2.rx_feed(C.key_frame(0x9C) + C.key_frame(0xAE))   # back to back: the frame queue keeps both (RQ-1,
+                                                                # F-1.52; before it 0xAE overwrote 0x9C, run 51412474446)
     el.advance(1.0)
     n0 = len(el.ble_rx)
     stimulus(el, 6.0)

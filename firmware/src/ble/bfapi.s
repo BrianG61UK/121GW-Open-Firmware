@@ -83,7 +83,8 @@ api_rx_last:    .space 2                    @ api_ticks at the last byte the key
 @ Clobbers : r0-r3, r12, flags (AAPCS)
 @ Context  : main only (fn_0800C332, first byte 0xB5)
 @ RAM      : writes bft_pkt (not used outside the page Ld: bft_poll assembles only while the page is shown)
-@ Note     : checks the copy, not ble_rx_buf (a byte arriving meanwhile overwrites ble_rx_buf, not ble_cmd_buf)
+@ Note     : checks the copy ble_cmd_buf, which fn_0800C332 took from the frame queue (RQ-1); bytes arriving meanwhile
+@            go to ble_rx_buf and the queue, never to ble_cmd_buf
 @ -----------------------------------------------------------------------------
 FUNC api_packet
     push {r4, r5, r6, lr}

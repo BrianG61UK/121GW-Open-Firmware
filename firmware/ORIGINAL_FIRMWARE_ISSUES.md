@@ -92,6 +92,7 @@ semantics, fix waits for owner approval; **by design** = documented, judged inte
 | OF-77 | Keys | One key pressed in the 2 s after every start and every wake from auto power-off starts a service path: MODE shows CAL1 (then REL: calibration mode), SETUP the date-code editing, MEM the cal.bin menu, RANGE all segments; a MODE pressed by chance after a start shows CAL1 | low | fixed |
 | OF-79 | Logging | The read back of a log flush never reports a differing byte; a flush writes the earlier bytes of its first sector back from one unchecked read; the closing MIN / MAX rows are never read back; a failed read back loses the rows and takes back 60 row numbers and a block whatever was written; logging start keeps rows pending from the run before; the byte copy counter of the write routine is 8 bits | medium | fixed |
 | OF-80 | Logging | The first flush of a forced new log file writes the header alone: the rows waiting in the ring are taken but never written, so up to 60 rows are lost at every forced new file | medium | fixed |
+| OF-81 | Bluetooth | The meter keeps one received command frame: a second frame before the main loop takes the first overwrites or tears it, and two key frames within 10 ms lose the first key | medium | fixed |
 
 ## Details
 ### OF-74 — DIODE 15 V: the bargraph flashes full once per reading
@@ -225,6 +226,19 @@ index at 60, restarts it at slot 0 and overwrites the pending rows; at the 60th 
 again.  The 60 rows are in neither file.  Only a logging stop before the next record writes them (its closing session).
 Port: after the header the flush goes on with the pending rows in the same flush (`log/files.s` log_flush_records); at
 a plain logging start nothing is pending and the flush is the header alone, as before.
+
+### OF-81 — one received command frame: a second one overwrites or tears it, a second key code replaces the first
+The USART2 handler (`IRQ38_Handler` 0x080247D8) collects a frame in the 20-byte buffer 0x20007B80 and, when it is
+complete, sets 0x20008030 (frame waiting) and 0x2000802F (its length) and starts the next frame at index 0 of the same
+buffer.  The main loop copies the buffer only at its step 11 (`FUN_0800C332`, called at 0x08024D56), byte by byte with
+interrupts on.  A second frame that completes before step 11 replaces the first; one that has started overwrites the
+head of the first while the old length stands (a torn frame); one that starts during the copy changes bytes of the copy.
+A key frame (0xF4) leaves its code in 0x2000806D with 0x20008069 set; the key step (`FUN_0801680C`) runs it only under
+the 10 ms flag, so a second key frame taken in the meantime replaces the first code.  Seen in the emulator: two key
+frames back to back lost the first (test_link2 L5, run 51412474446), seven back to back ran three key codes of seven
+(test_rx_queue Q3 on F-1.51).  Port (F-1.52): complete frames go into a queue of eight slots (seven wait at most) in
+RAM above 0x20008100; the handler writes only the newest slot, the main loop takes the oldest, one per pass, and none
+while a remote key still waits for the key step.  Emulator `test_rx_queue.py` Q1..Q5.
 
 
 ### OF-01 — stale index when a table search fails

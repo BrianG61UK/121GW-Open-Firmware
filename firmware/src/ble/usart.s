@@ -93,6 +93,19 @@ ble_usart_on:       .space 1            @ 1 between the end of usart2_init and t
 ble_txq_head:       .space 1            @ queue write index (main)
     .global ble_txq_tail
 ble_txq_tail:       .space 1            @ queue read index (USART2 handler)
+@ RQ-1 (F-1.52): queue of complete received command frames (v2.05 kept one in ble_rx_buf, so a second frame before
+@ the main loop's step 11 overwrote or tore the first).  The USART2 handler is rxq_tail's only writer and writes only
+@ slot rxq_tail; main (fn_0800C332) is rxq_head's only writer and reads only slot rxq_head: no interrupt mask needed.
+@ Empty: head == tail; full: ((tail + 1) AND 7) == head, so seven frames wait at most and a frame arriving then is
+@ dropped.  RXQ_SLOTS, RXQ_SLOT: inc/config.inc.
+    .global rxq_head
+rxq_head:           .space 1            @ index of the oldest waiting frame (main)
+    .global rxq_tail
+rxq_tail:           .space 1            @ index of the next free slot (USART2 handler)
+    .global rxq_len
+rxq_len:            .space RXQ_SLOTS    @ length of the frame in each slot
+    .global rxq_buf
+rxq_buf:            .space RXQ_SLOTS * RXQ_SLOT
     .balign 2
     .global ble_cts_seen
 ble_cts_seen:       .space 2            @ BW-2: USART2 handler passes that found SR.CTS set (the module's RTS changed
@@ -354,7 +367,7 @@ ENDFUNC ble_cts_guard
 @ Clobbers : r0-r3, flags
 @ Context  : main only
 @ RAM      : writes ble_tx_state, ble_start_pending, ble_frame_ready, ble_txq_head, ble_txq_tail, ble_tx_idx,
-@            ble_rx_idx, ble_rx_expect, ble_rx_ready, l2_blk_ready
+@            ble_rx_idx, ble_rx_expect, ble_rx_ready, rxq_head, rxq_tail (RQ-1), l2_blk_ready
 @ -----------------------------------------------------------------------------
 FUNC ble_link_reset
     mrs r3, primask                         @ the USART2 handler uses this state: mask it for the reset
@@ -377,7 +390,11 @@ FUNC ble_link_reset
     ldr r1, =ble_rx_expect
     strb r0, [r1]                           @ no expected length (v2.05 0x2000802E)
     ldr r1, =ble_rx_ready
-    strb r0, [r1]                           @ no command waiting (v2.05 0x20008030)
+    strb r0, [r1]                           @ no command waiting (v2.05 0x20008030; no longer the handoff, RQ-1)
+    ldr r1, =rxq_head
+    strb r0, [r1]                           @ RQ-1: the frame queue empty (inside the mask: the handler writes rxq_tail)
+    ldr r1, =rxq_tail
+    strb r0, [r1]
     ldr r1, =l2_blk_ready
     strb r0, [r1]                           @ IMP-62: no block pending
     @ E1g: no byte gap may outlive the reset.  Each register is written only while its clock is on (at the init call
@@ -767,7 +784,8 @@ ENDFUNC ble_tx_pump
 @ Out      : -
 @ Clobbers : r0-r3, r12, flags (hardware stacking; r4-r6 saved)
 @ Context  : USART2 interrupt, priority 0
-@ RAM      : reads ble_usart_on; writes ble_rx_buf, ble_rx_idx, ble_rx_expect, ble_rx_len, ble_rx_ready; the extended
+@ RAM      : reads ble_usart_on, rxq_head; writes ble_rx_buf, ble_rx_idx, ble_rx_expect, rxq_buf, rxq_len, rxq_tail
+@            (RQ-1: a complete frame goes into the queue; ble_rx_len and ble_rx_ready no longer written here); the extended
 @            diagnosis counters (xd_*, ble/xdiag.s)
 @ Spec     : analysis/ble_packet.md 6 (receive side); DESIGN.md 6.26; RM0038 27.3.3 (overrun error), 27.6.1 (SR.ORE)
 @ Deviation: OF-10 (TXE branch moved to ble_tx_pump), NF-04 (bytes received while HSE is the system clock are
@@ -987,13 +1005,29 @@ FUNC ble_usart2_isr
     ldrb r0, [r0]
     cmp r3, r0
     blo .Lisr_done                          @ frame not complete (v2.05 0x08024896 bcc)
-    movs r1, #1
-    ldr r3, =ble_rx_ready
-    strb r1, [r3]                           @ command waiting (v2.05 0x2000802B0 area: 0x20008030)
-    ldr r3, =ble_rx_len
-    strb r0, [r3]                           @ length of the frame = expected length
-    movs r0, #0
-    strb r0, [r2]                           @ next frame starts at index 0
+    movs r3, #0
+    strb r3, [r2]                           @ next frame starts at index 0
+    @ RQ-1: the frame (r0 = its length = expected length: 5 key, 15 clock, 8..12 meter API) goes into the queue; v2.05 set ble_rx_ready and
+    @ ble_rx_len here and left the frame in ble_rx_buf, where the next frame overwrote it
+    ldr r1, =rxq_head
+    ldrb r1, [r1]                           @ r1 = head (main may move it on meanwhile: the queue only looks fuller)
+    ldr r2, =rxq_tail
+    ldrb r3, [r2]                           @ r3 = tail, the slot to fill
+    adds r6, r3, #1
+    and r6, r6, #(RXQ_SLOTS - 1)            @ r6 = the tail after this frame (r6, the SR value, is not needed now)
+    cmp r6, r1
+    beq .Lisr_done                          @ queue full: the new frame is dropped
+    ldr r1, =rxq_len
+    strb r0, [r1, r3]                       @ rxq_len[tail] = length
+    ldr r1, =rxq_buf
+    movs r4, #RXQ_SLOT                      @ r4 (USART2_BASE) is not needed now
+    mla r1, r3, r4, r1                      @ r1 = slot tail
+    ldr r4, =ble_rx_buf
+1:  subs r0, r0, #1
+    ldrb r3, [r4, r0]
+    strb r3, [r1, r0]                       @ slot[i] = ble_rx_buf[i], i = length - 1 .. 0
+    bne 1b
+    strb r6, [r2]                           @ tail moves on after the copy: main sees the frame only whole
 .Lisr_done:
     pop {r4, r5, r6, pc}
 ENDFUNC ble_usart2_isr

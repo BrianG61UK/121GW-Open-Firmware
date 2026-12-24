@@ -29,7 +29,7 @@
     .equ FW_VER_C1, '-'
     .equ FW_VER_C2, '1'
     .equ FW_VER_C3, '5'
-    .equ FW_VER_C4, '1'
+    .equ FW_VER_C4, '2'
 
     @ DEBUG = 1 sets DBGMCU_CR DBG_SLEEP | DBG_STOP | DBG_STANDBY at every start as v2.05 does (0x0801BEF8).
     @ Production (0) leaves DBGMCU_CR alone so STOP is the true low-current STOP (NF-18, RM0038 30.16.3).
@@ -104,6 +104,10 @@
 @ -----------------------------------------------------------------------------
     .equ API_MAXPAY, 4                  @ largest request payload (PUT two-byte form): 8 + 4 = 12 bytes <= ble_rx_buf (20)
     .equ API_GAP_TICKS, 10              @ 10 ms ticks (api_ticks - api_rx_last) without a byte that drop a packet cut short (100 ms)
+
+@ RQ-1 (F-1.52): queue of complete received command frames (ble/usart.s rxq_*, ble/commands.s fn_0800C332, sys/main.s)
+    .equ RXQ_SLOTS, 8                   @ power of two (indices masked with RXQ_SLOTS - 1); seven frames wait at most
+    .equ RXQ_SLOT,  20                  @ bytes per slot = ble_rx_buf (frames are 5, 15 or 8..12 bytes)
 
 @ -----------------------------------------------------------------------------
 @ Power-on window (CAL module, DESIGN.md 7.1)
