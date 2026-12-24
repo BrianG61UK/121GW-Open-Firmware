@@ -24,6 +24,8 @@
     .equ MDC_NFIRST, 4                      @ samples in the first displayed mean after a change (ARS 5.2 P5, N_first = 4)
     .equ MDC_BEEP_N, 26                     @ IMP-66: BEEP block outside calibration mode, 26 x 3.91 ms = 102 ms
     .equ MDC_SLOW_N, 12                     @ IMP-66: DCmV r0, TEMP, DIODE, currents outside calibration mode (was 16)
+    .equ MDC_MV1_N, 51                      @ issue 50 (F-1.53): DCmV r1 outside calibration mode,
+                                            @ 51 x 3.918 ms = 199.8 ms per value (was 16: 62.7 ms)
     .equ MDC_FIRST_MASK, (1<<1)|(1<<2)|(1<<3)|(1<<4)|(1<<9)|(1<<10)|(0x3F<<16)   @ modes 1, 2, 3, 4, 9, 10 and the currents 16..21
 
     .section .text.mdc.ad1, "ax", %progbits
@@ -74,7 +76,8 @@ ENDFUNC fn_080062F8
 @ Deviation: IMP-03 (OHM block size, production only), IMP-04 (BEEP block of 64, production only), IMP-01 (first mean, production only),
 @            IMP-23 (DCV outside calibration mode: mdc_dcv_accumulate, production only), IMP-66 (outside calibration
 @            mode N comes from mdc_retune: the counts below are sized for the datasheet rate, chop rows take twice as long)
-@ N = 16 for every mode except OHM (mode 9): v2.05 8 samples (range 5: 1 sample).  Sum and mean are signed 32-bit; the mean is
+@ v2.05: N = 16 for every mode except OHM (mode 9): 8 samples (range 5: 1 sample); outside calibration mode mdc_retune then
+@ gives the production count (BEEP 26, OHM r0..r4, 12 for DCmV r0 / TEMP / DIODE / currents, 51 for DCmV r1).  Sum and mean are signed 32-bit; the mean is
 @ sum / count with SDIV (truncation toward zero).  Production: N for OHM ranges 0..6 = 8, 8, 32, 16, 16, 1, 8 (mdc_ohm_samples).
 @ The block time is then 100 ms (r0, r1), 100 ms (r2, r3, r4) and 200 ms / 200 ms (r5, r6) at the row rates of hy3131_model.md 3.
 @ Production, BEEP (mode 10): N = 64 (100 ms at the 640 sps row, ARS 8.2); v2.05 N = 16.
@@ -278,7 +281,9 @@ ENDFUNC ad1_accumulate_average
 @ 2026-11-10 (OSR 256 3.91 ms, 512 7.03 ms, 1024 13.27 ms, 2048 25.75 ms, 4096 50.71 ms; HARDWARE_TEST.md H5), twice
 @ the datasheet period the counts of IMP-03 / IMP-04 were sized for.  New counts (owner 2026-11-10: "a good middle
 @ ground"): BEEP 26 (102 ms), OHM r0 / r1 6 (154 ms), r2 15 (105 ms), r3 / r4 8 (106 ms); DCmV r0, TEMP, DIODE and
-@ the current modes 16..21: 12 (DIODE and currents 159 ms, DCmV r0 / TEMP 608 ms).  Kept: OHM r5 (1) and r6 (8),
+@ the current modes 16..21: 12 (DIODE and currents 159 ms, DCmV r0 / TEMP 608 ms).  DCmV r1 (GitHub issue 50, F-1.53):
+@ MDC_MV1_N = 51 (199.8 ms, 5 values per second; with 16 it showed 16 per second).  The first value after a range
+@ change is still the early MDC_NFIRST mean (emulator: 70 ms after RANGE, as with 16).  Kept: OHM r5 (1) and r6 (8),
 @ DCV (IMP-23 window, mdc_dcv_accumulate), LowZ, ACV / ACmV / CAP (chop off or not ranged by samples), VA.
 @ Calibration mode keeps every count, so a capture averages as many samples as before.  ar/arfast.s applies the same
 @ function to its samples-per-mean M, so the discard arithmetic of the autorange profile stays consistent.
@@ -286,6 +291,7 @@ ENDFUNC ad1_accumulate_average
 @ Out      : r0 = N to use (1..64)
 @ Clobbers : r3, flags
 @ Context  : main (ad1_accumulate_average, ar_apply)
+@ RAM      : reads 0x2000808A (calibration mode)
 @ -----------------------------------------------------------------------------
 FUNC mdc_retune
     ldr r3, =v_2000808A
@@ -304,8 +310,9 @@ FUNC mdc_retune
     bx lr
 2:  cmp r1, #3
     bne 3f
-    cbnz r2, 9f                             @ DCmV r1: an OSR 256 row (3.9 ms), 16 samples stay
-    b 8f                                    @ DCmV r0
+    cbz r2, 8f                              @ DCmV r0
+    movs r0, #MDC_MV1_N                     @ DCmV r1 (OSR 256 row, 3.918 ms): 51, 199.8 ms per value (issue 50)
+    bx lr
 3:  cmp r1, #5
     beq 8f                                  @ TEMP
     cmp r1, #11

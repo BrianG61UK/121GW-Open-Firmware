@@ -8,7 +8,8 @@ instead saw N itself when a read fell between its store and its clear, ad1.s 0x0
 period of chop rows, HARDWARE_TEST.md H5) and with calibration mode set in RAM (0x2000808A = 1: the counts of before
 IMP-66, so a calibration capture averages as many samples as before):
   T1 BEEP 26 (64); T2 OHM ranges 0..4 6, 6, 15, 8, 8 (8, 8, 32, 16, 16), range 6 8 (8); T3 DIODE 12 (16);
-  T4 DCmV range 0 12 (16); T5 TEMP 12 (16); T6 DCuA 12 (16).
+  T4 DCmV range 0 12 (16); T5 TEMP 12 (16); T6 DCuA 12 (16); T7 DCmV range 1 51 (16) once the settle count after the
+  range change has run out (GitHub issue 50, F-1.53: 16 while it runs).
 The ranges of OHM are set with RANGE as on the meter (open input: autorange ends in range 6, the first press holds it,
 each further press steps to the next range).  The helpers are those of test_backlight_timer.py.
 """
@@ -93,6 +94,14 @@ def run_tests(image):
         check(meter(image, 3, {0x09: 5}), 'TEMP', 16 if cal else 12, 2.5, cal)
         print('T6 DCuA')
         check(meter(image, 7, {0x0D: 0x11}), 'DCuA', 16 if cal else 12, 1.5, cal)
+        print('T7 DCmV range 1')
+        e = meter(image, 3, {0x09: 3})
+        e.command({'input': {'kind': 'V', 'value': 0.3, 'ac': False}})   # autorange to range 1, settle over
+        e.advance(2.0)
+        if T.rd(e, ADDR_RANGE) == 1:
+            check(e, 'DCmV r1', 16 if cal else 51, 1.5, cal)
+        else:
+            T.check('DCmV, 0.3 V input: range 1', False, 'range %d' % T.rd(e, ADDR_RANGE))
 
 
 def main(argv):

@@ -115,6 +115,7 @@ def run_tests(image):
     stream = btft.pack_stream(data)
     npk, nplain = len(btft.data_packets(stream)), len(btft.data_packets(data))
     got, end = send_stream(link, data, stream, again=5)
+    e.advance(0.3)                                   # the page is redrawn in the next refresh pass (as test_bt_upload)
     T.check('Z1: every DATA accepted', all(a is not None and a[1] == 0 for a in got), repr([a for a in got if a][-1:]))
     T.check('Z1: packet 5 again accepted (next 6)', got[6] is not None and got[6][1] == 0 and got[6][2] == 6, repr(got[6]))
     T.check('Z1: END status 0, "Ld oK"', end is not None and end[1] == 0 and T.sub_text(e) == 'LD oK',

@@ -62,6 +62,9 @@ SCRIPTS = {
     'test_setup_walks.py': ['firmware/src/set/', 'firmware/src/log/', 'firmware/src/func/'],
     # samples per mean outside and inside calibration mode (IMP-66)
     'test_mean_count.py': ['firmware/src/mdc/', 'firmware/src/ar/', 'firmware/src/cal/', 'emulator/emu/hy3131.py'],
+    # DC mV update rates and range-change times (GitHub issue 50, F-1.53)
+    'test_mv_rate.py': ['firmware/src/mdc/', 'firmware/src/ar/', 'firmware/src/mode/', 'firmware/src/func/',
+                        'emulator/emu/hy3131.py', 'emulator/scripts/test_mv_rate.py'],
     # battery type page bAt, the low-battery limits, the power-on battery display and beep (IMP-67)
     'test_battery_type.py': ['firmware/src/pwr/', 'firmware/src/set/', 'firmware/src/ui/', 'firmware/src/bzb/',
                              'firmware/src/ble/', 'firmware/src/cal/bootwin.s', 'emulator/scripts/test_battery_trim.py'],

@@ -145,7 +145,7 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   the last N means (`fn_0800B754`, `fn_08008344` and the OF-28 blocks); a step larger than the threshold restarts the
   filter at once, a smaller change takes up to N means. Level 2 uses a quarter of every depth, at least 1 (10 -> 2,
   20 -> 5, 5 -> 1, 2 -> 1); thresholds unchanged. The mean lengths, so the update rate of the digits (since IMP-66:
-  DCV 206 ms, DCmV range 0 and TEMP 608 ms, Ohm 105..154 ms (ranges 5 and 6 about 400 ms), currents and DIODE 159 ms,
+  DCV 206 ms, DCmV range 0 and TEMP 608 ms, DCmV range 1 200 ms (since F-1.53, GitHub issue 50; 63 ms before), Ohm 105..154 ms (ranges 5 and 6 about 400 ms), currents and DIODE 159 ms,
   BEEP 102 ms, ACV and ACmV 100 ms in the production build), auto-ranging, the settle counts and the HY3131 rows are not
   changed by the display level. Shorter means were not taken: auto-ranging (`ar_apply`, M = 16), the settle counts, the AC+DC
   and burden dwell and the Ohm range-change skip all count means.
