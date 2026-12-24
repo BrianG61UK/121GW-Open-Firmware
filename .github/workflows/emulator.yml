@@ -154,7 +154,15 @@ jobs:
           set -euo pipefail
           dmg="121GW-Open-Firmware-Emulator-$RELEASE_TAG-macos-${{ matrix.arch }}.dmg"
           mkdir mnt
-          hdiutil attach -nobrowse -readonly -mountpoint mnt "$dmg"
+          # run 51498430985 (v1.5.2): the attach right after the image was created failed with "hdiutil: attach failed
+          # - Resource temporarily unavailable" (the same step passed on v1.5.0 and v1.5.1, and on the rerun); a
+          # temporary refusal is tried again, up to 10 times 3 s apart, any other error fails at once
+          for i in $(seq 10); do
+            if hdiutil attach -nobrowse -readonly -mountpoint mnt "$dmg" 2> attach.err; then break; fi
+            cat attach.err
+            grep -q 'Resource temporarily unavailable' attach.err && [ "$i" -lt 10 ] || exit 1
+            sleep 3
+          done
           mnt/121GW\ Emulator.app/Contents/MacOS/121gw-emulator --no-open --port 8131 --app "$PWD/dist/2_fast/EEVBlog.bin" > app.log 2>&1 &
           python -I emulator/tools/smoke.py --url http://127.0.0.1:8131 --expect-direct --expect-synthetic \
             --load dist/2_fast/EEVBlog.bin || { cat app.log; exit 1; }
