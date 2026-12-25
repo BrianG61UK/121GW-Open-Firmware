@@ -1,6 +1,6 @@
 # Display pictures for the user manual
 
-Made by `tools/make_screens.py` from the emulator running the production firmware (`firmware/build/EEVBlog.bin`; F-1.06; the pictures of the clamp, the own continuity threshold and the battery F-1.37; special_version.png F-1.50) with the synthetic EEPROM; every picture shows the display words the firmware wrote, drawn with the emulator page's glass layers.  Pictures that show the whole front panel (695 x 1338 px) include the dial position and the plugged jacks; the others are cut off below the keys (695 x 665 px).  "main" and "sub" are the decoded text of the main and sub display (the font draws S like 5, b like B, I like 1).  Keys: "long" = held 1 s.  In the edit state of a SETUP page (SETUP held 1 s) the value blinks; an edit picture is made only where the lit phase differs from the normal page, otherwise the normal page picture shows it.  The emulator runs without measurement noise, so every run gives the same readings.
+Made by `tools/make_screens.py` from the emulator running the production firmware (`firmware/build/EEVBlog.bin`; F-1.06; the pictures of the clamp, the own continuity threshold and the battery F-1.37; special_version.png and setup_49_BT0FF.png F-1.54) with the synthetic EEPROM; every picture shows the display words the firmware wrote, drawn with the emulator page's glass layers.  Pictures that show the whole front panel (695 x 1338 px) include the dial position and the plugged jacks; the others are cut off below the keys (695 x 665 px).  "main" and "sub" are the decoded text of the main and sub display (the font draws S like 5, b like B, I like 1).  Keys: "long" = held 1 s.  In the edit state of a SETUP page (SETUP held 1 s) the value blinks; an edit picture is made only where the lit phase differs from the normal page, otherwise the normal page picture shows it.  The emulator runs without measurement noise, so every run gives the same readings.
 
 The repository keeps only the pictures the manual uses (src/manual.html), reduced for print to 560 px (display) or
 420 px (whole panel) wide with 96 colours; the other pictures listed below are made again by running make_screens.py.
@@ -81,6 +81,7 @@ The repository keeps only the pictures the manual uses (src/manual.html), reduce
 | setup_09_1n__0.png | SETUP page 1n  0 (item 9) - main display "1.2340", sub display "1n  0", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 9 x |
 | setup_20_BL0FF.png | SETUP page BL0FF (item 20) - main display "1.2340", sub display "BL0FF", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 10 x |
 | setup_21_BT__2.png | SETUP page BT  2 (item 21) - main display "1.2340", sub display "BT  2", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 11 x |
+| setup_49_BT0FF.png | SETUP page BT0FF (item 49, F-1.54) - main display "1.2340", sub display "BT0FF", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; meter walk, SETUP from bt (item 21) once |
 | setup_39_LD_BT.png | SETUP page LD-BT (item 39) - main display "1.2340", sub display "LD-BT", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 12 x |
 | setup_22_rEL_D.png | SETUP page rEL-D (item 22) - main display "1.2340", sub display "rEL-D", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 13 x |
 | setup_24_D5P_1.png | SETUP page D5P 1 (item 24) - main display "1.2340", sub display "D5P 1", lit: DC SegV apo auto, bar graph 7 segments | dial 2 (V), DCV; input V 1.234 V; SETUP pressed 14 x |
@@ -143,7 +144,7 @@ Not made:
 
 | File | What it shows | How it was made |
 |---|---|---|
-| special_version.png | Power-on: the firmware version on the sub display (the main display is still blank) - main display "", sub display "F-1.50", lit: bt | dial 2 (V); power cycle, display after 0.10 s |
+| special_version.png | Power-on: the firmware version on the sub display (the main display is still blank) - main display "", sub display "F-1.54" (bt not lit: Bluetooth at power-on off, the default) | dial 2 (V); power cycle, display after 0.10 s |
 | special_lamptest.png | Lamp test of the power-on window: every segment on | power cycle with RANGE + MIN/MAX held, display after 1 s |
 | msg_oFF.png | Power-off screen "-oFF-" (auto power-off, shown for the last beep) - main display "-oFF-", sub display "" | dial 2 (V); auto power-off countdown (RAM 0x20000230) set to 2 s and run out |
 | msg_SdCAL.png | cal.bin menu "SdCAL" (MEM + PEAK held at power-on) - main display "5D.CAL", sub display "" | power cycle with MEM + PEAK held, released after 1 s |

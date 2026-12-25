@@ -69,6 +69,7 @@ Bluetooth, the 121GW Companion, lives on the branch [`companion`](../../tree/com
 | Backlight auto-off and memory | SETUP page `bL` | switches the backlight off after 30 s .. 99 min; any key or dial turn switches it on again; the on/off state is kept over a power-off |
 | dBm reference | ACV, SETUP dBm page | dBm into 600, 50 or 75 ohm, or dBV |
 | Bluetooth speed | SETUP page `bt` | 2, 4, 10 or 20 readings per second |
+| Bluetooth at power-on | SETUP page `btOFF` / `btOn` | Bluetooth on at every start, or off until PEAK is held (off by default; F-1.54, GitHub issue 51) |
 | REL in percent | SETUP page `rEL` | REL shows the deviation from the reference in % |
 | Thermocouple type | TEMP, SETUP page `tc` | K, J, T, N, R or S probes |
 | Display level | SETUP page `dSP` | less smoothing: small changes show about 4x sooner |
