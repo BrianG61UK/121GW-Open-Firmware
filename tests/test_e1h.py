@@ -11,7 +11,10 @@ from test_app import AppCase
 from test_frames import block
 
 QUIET = frames.L2_QUIET
-SLACK = 0.3                                            # allowed lateness of the early send (0.05 s slices, scheduling)
+SLACK = 0.8                                            # allowed lateness of the early send (0.05 s slices, scheduling;
+#   0.3 was passed by 0.355 s on the macOS x86_64 runner, run 51709137579).  QUIET + SLACK = 1.3 s stays below the
+#   gap a send at the timeout would give in every test here (smallest: test 2, 3.0 - 1.45 = 1.55 s), so "early, not
+#   at the timeout" is still what the check proves.
 
 
 class Damage:
