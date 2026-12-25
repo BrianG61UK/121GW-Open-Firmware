@@ -83,7 +83,9 @@ def run_tests(image, a_rate, a_dbm):
     T.check('after the save the edit has ended: steady "bt 20", no blink', 'BT 20' in texts and '     ' not in texts,
             'samples=%r' % (texts,))
     T.press(e, 'SETUP', gap=0.5)
-    T.check('SETUP short on bt goes to the page Ld (item 39, IMP-28)', T.rd(e, ADDR_ITEM) == 39)
+    T.check('SETUP short on bt goes to the page btOn / btOFF (item 49, IMP-76)', T.rd(e, ADDR_ITEM) == 49)
+    T.press(e, 'SETUP', gap=0.5)
+    T.check('SETUP short on btOn / btOFF goes to the page Ld (item 39, IMP-28)', T.rd(e, ADDR_ITEM) == 39)
     to_item(e, 0)                                    # Ld -> CL -> item 0 (no Fr: no two-part bootloader in the emulator)
     T.check('SETUP short through the remaining pages: item 0', T.rd(e, ADDR_ITEM) == 0)
     T.long_press(e, 'PEAK')

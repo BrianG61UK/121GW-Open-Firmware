@@ -117,7 +117,8 @@ ENDFUNC blcmd_info
 @ -----------------------------------------------------------------------------
 @ blcmd_ble_on - Bluetooth on, the steps of a long PEAK that switches it on (key/long.s .Llp_key_peak): the transfer flag,
 @ no pending remote key, the module told (fn_0800C51A), the counter 0x20007FB0 cleared; called at power-up by a
-@ the firmware at every start (config.inc BLE_AT_POWERUP = 1, from F-1.48)
+@ the firmware at start when the page btOn / btOFF says on or an update over Bluetooth left its note (sys/main.s,
+@ IMP-76, IMP-53), and on a wake from auto power-off that had Bluetooth on (pwr/poweroff.s, IMP-48)
 @ Clobbers : r0-r3, r12, flags
 @ -----------------------------------------------------------------------------
 FUNC blcmd_ble_on

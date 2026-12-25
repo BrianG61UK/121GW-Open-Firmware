@@ -34,7 +34,7 @@ view, Ω only) → `HUnt` (capacitance anti-hunting, CAP only) → `CHIrP` (diod
 temperature page.
 
 **Meter pages** (on `SEt` hold **SETUP**): battery → `bAt` (battery type, alkaline or NiMH) → `APO` (auto power-off) → `b-On` (buzzer) → `Lcd` (contrast) →
-year → month and day → hour and minute → ID → `bL` (backlight) → `bt` (Bluetooth speed) → `Ld` (firmware and files over
+year → month and day → hour and minute → ID → `bL` (backlight) → `bt` (Bluetooth speed) → `btOFF` / `btOn` (Bluetooth at power-on, F-1.54) → `Ld` (firmware and files over
 Bluetooth) → `Fr` (format the card as exFAT, only with the new bootloader) → `CL` (12 / 24-hour clock) → `bAcK` (F-1.26,
 GitHub issue 31: SETUP there, short or long, goes straight back) → the temperature page.  Changing the function or
 switching off also ends the meter pages.
@@ -70,6 +70,11 @@ Check: 1.000 V reads 2.218 dBm (600 ohm), 13.01 dBm (50 ohm), 11.25 dBm (75 ohm)
 ## Bluetooth speed
 
 - **Bluetooth on / off:** hold **1ms PEAK** until **BT** shows / disappears, as on the original firmware.
+- **Bluetooth at power-on (F-1.54 or newer, GitHub issue 51):** the meter page after `bt` shows `btOFF` (the default:
+  Bluetooth stays off until you hold PEAK, as on the original firmware) or `btOn` (Bluetooth on at every start).  Hold
+  SETUP until the page blinks, REL or PEAK to switch, hold SETUP to save; it acts from the next start.  F-1.48 to F-1.53
+  switched Bluetooth on at every start without a choice.  After an update over Bluetooth the meter still switches it on
+  once by itself, so the Companion can reconnect.
 - **Auto power-off time (F-1.18 or newer):** the SETUP page APO (the second page, as on the original firmware) offers
   `APO.oF` (off), `APO. 1`, `APO.15`, `APO.30` (the default) and `APO.60` minutes: hold SETUP until the value blinks,
   REL / PEAK to change, hold SETUP to save.  While MIN/MAX is on the time is doubled (as the original doubles 30 to 60

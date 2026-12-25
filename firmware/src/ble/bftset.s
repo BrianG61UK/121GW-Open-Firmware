@@ -59,6 +59,9 @@
 @                                                            IMP-51; 0 = off, v2.05's jump chirp, 1 = on)
 @     0x02F continuity hysteresis 1..250  set_uh_tenth       -                        set_uh_edit      (page HY, IMP-64;
 @                                                            tenths of an ohm)
+@     0x2D8 Bluetooth at power-on 0..1    set_btpon_saved / set_btpon_on  -           set_btpon_edit   (page btOn / btOFF,
+@                                                            IMP-76; 0 = off, 1 = on; GET reads the saved value, PUT
+@                                                            sets the page value and saves it)
 @     0x02D continuity threshold  1..500  set_ut_ohm (u16)   -                        set_ut_edit      (page th, IMP-64;
 @           of the user codes                                ohm; two-byte, the last entry; stored in 0x02D..0x02E)
 @ 0x020 holds five settings: bit 0 the REL view (page rEL), bits 2..1 the logging trigger 0..2 (page tr; 3 is refused),
@@ -87,8 +90,8 @@
     .include "ram_v205.inc"
     .include "config.inc"
 
-    .equ BFS_N,             21              @ one-byte entries of bfs_tab, first in the table (checked below)
-    .equ BFS_NW,            23              @ every entry, the two-byte ones last (IMP-64; 0x018 IMP-65)
+    .equ BFS_N,             22              @ one-byte entries of bfs_tab, first in the table (checked below)
+    .equ BFS_NW,            24              @ every entry, the two-byte ones last (IMP-64; 0x018 IMP-65)
     .equ BFS_REC,           28              @ bytes of one entry
     .equ BFS_ST_NOTALLOWED, 3
     .equ BFS_ST_ARG,        0x22
@@ -141,6 +144,7 @@ bfs_tab:
     BFS_ENTRY 0x02B, 0,   3,   0,   0,             0, pwr_apo_code,      pwr_apo_code,     0,               fn_08015A22
     BFS_ENTRY 0x02C, 0,   1,   0,   0,             0, set_chirp_on,      set_chirp_on,     mres_chirp_reset, set_chirp_edit
     BFS_ENTRY 0x02F, 1,   250, 0,   0,             0, set_uh_tenth,      set_uh_tenth,     0,               set_uh_edit
+    BFS_ENTRY 0x2D8, 0,   1,   0,   0,             0, set_btpon_saved,   set_btpon_on,     0,               set_btpon_edit   @ IMP-76
 bfs_tab_wide:                               @ the two-byte settings: GET with flags 1 and the two-byte PUT only
     BFS_ENTRY 0x02D, 1,   500, 0,   0,             BFS_KIND_U16, set_ut_ohm, set_ut_ohm,   0,               set_ut_edit
     @ IMP-65: the logging interval (page In, item 9) in seconds 0..999 as fn_08015AC0 steps it; set = the edit buffer,

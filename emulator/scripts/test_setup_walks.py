@@ -65,8 +65,8 @@ def run_tests(image):
     T.long_press(e, 'SETUP')
     T.check('W2: long SETUP on SEt opens item 1, no edit', T.rd(e, ADDR_ITEM) == 1 and T.rd(e, ADDR_EDIT) == 0,
             'item %d edit %d' % (T.rd(e, ADDR_ITEM), T.rd(e, ADDR_EDIT)))
-    seq = walk(e, 14)
-    T.check('W2: bAt 47, 2 .. 8 -> bL bt Ld CL bAcK -> 0', seq == [47, 2, 3, 4, 5, 6, 7, 8, 20, 21, 39, 25, 44, 0], repr(seq))
+    seq = walk(e, 15)
+    T.check('W2: bAt 47, 2 .. 8 -> bL bt btOn Ld CL bAcK -> 0', seq == [47, 2, 3, 4, 5, 6, 7, 8, 20, 21, 49, 39, 25, 44, 0], repr(seq))
 
     print('W3 ACV and DIODE')
     e = start(image, 2)                                  # V position: DCV, MODE to ACV

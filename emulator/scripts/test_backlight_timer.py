@@ -105,8 +105,8 @@ BLE_ON = 0x2000802B                             # key_ble_on (ble/blcmd.s blcmd_
 
 
 def ble_on(e):
-    """Bluetooth on: a long PEAK only while it is off (from F-1.48 the firmware switches it on at every start,
-    config.inc BLE_AT_POWERUP, and a long PEAK would switch it off again)."""
+    """Bluetooth on: a long PEAK only while it is off (the page btOn switches it on at the start, IMP-76, and a long
+    PEAK would switch it off again)."""
     if rd(e, BLE_ON) == 0:
         long_press(e, 'PEAK')
 
@@ -153,7 +153,7 @@ def to_meter_walk(e):
     return rd(e, ADDR_ITEM) == 1
 
 
-METER_PAGES = {1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 25, 39, 40, 44, 47}   # the pages of the meter walk (IMP-52; bAcK 44, IMP-57; bAt 47, IMP-67)
+METER_PAGES = {1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 25, 39, 40, 44, 47, 49}   # the pages of the meter walk (IMP-52; bAcK 44, IMP-57; bAt 47, IMP-67; btOn 49, IMP-76)
 
 
 def to_item(e, want, limit=24):

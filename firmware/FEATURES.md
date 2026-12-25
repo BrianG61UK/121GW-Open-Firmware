@@ -1206,6 +1206,29 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
 - Emulator: `test_rx_queue.py` Q1..Q5 (two, a key and a clock, seven, and one and a half frames back to back; the
   queue empty after Bluetooth off and on); `test_link2.py` L5 sends its two frames back to back again.
 
+### 2.54 Bluetooth at power-on, SETUP page btOn / btOFF (IMP-76, F-1.54, production image; GitHub issue 51)
+- Request (GitHub issue 51): Bluetooth was on at every start since F-1.48 (config.inc BLE_AT_POWERUP 1), with no
+  choice.  Owner decisions 2026-12-24: a SETUP page with On / Off, default Off; EEPROM byte 0x2D8; texts `btOn` /
+  `btOFF`; the page right after `bt` in the meter walk.
+- Page: item 49, meter walk `bt` (21) -> 49 -> `Ld` (39).  Sub display `btOFF` or `btOn `; long SETUP starts the edit
+  (the sub display blinks), REL or PEAK switches, long SETUP saves, SETUP short leaves without a save; an edit that
+  times out reads the EEPROM again.  Outside an edit the page always shows the saved value (`set/btpon.s`
+  `set_btpon_draw`).
+- Start: `sys/main.s` reads `set_btpon_saved` (loaded from EEPROM 0x2D8 by `set_state_reset`): 1 calls `blcmd_ble_on`
+  as a long PEAK does; any other value leaves Bluetooth off as v2.05.  The note of an update over Bluetooth (IMP-53)
+  still switches it on once; a wake from auto power-off keeps the state Bluetooth had before (IMP-48).  The switch
+  BLE_AT_POWERUP is gone.
+- Storage: EEPROM 0x2D8 (EEPROM_MAP.md 4.1), 1 = on; 0, 0xFF and any other value read as off and the byte is left as
+  found.  Written only by the save (`set_nvm_store`, class SETTINGS, refused below 4.1 V like the other settings).
+- Remote: the card settings request GET lists 0x2D8 and PUT 0x2D8 saves it (`ble/bftset.s`, page Ld), so the apps show
+  the setting with the meter's other settings.
+- RAM: `set_btpon_on`, `set_btpon_saved` in `.bss_port.set`; calibration, serial and options stay in the v2.05 RAM below
+  0x200080FC.
+- Emulator: `test_bt_poweron.py` B1..B9; the tests that walk the meter pages or list the settings follow the new page
+  (`test_setup_walks.py`, `test_bft_settings.py`, `test_bft_files.py`, `test_meter_api.py`, `test_apo_wake.py`,
+  `test_bt_upload.py`, `test_link2.py`, `test_ble_rate.py`, `test_cont_user.py`, `test_xdiag.py`, `test_msical.py`,
+  `test_backlight_timer.py`: Bluetooth switched on by a long PEAK only while it is off).
+
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|
 | 0x00F | 2.8 thermocouple | 0 K, 1 J, 2 T, 3 N, 4 R, 5 S | K | 0x00C..0x00E rotary memory | approved, implemented |
@@ -1224,6 +1247,7 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
 | 0x02C | 2.25 DIODE chirp | 0 off (v2.05 jump chirp), 1 on (contact chirp) | off | none (free word 0x02C..0x02F) | approved, implemented (planned for the HI limit of 2.1, which stays RAM only) |
 | 0x02D..0x02E | 2.38 continuity | user threshold 1..500 ohm, u16 big endian | 30 ohm | 0x02C chirp, 0x02F | approved 2026-11-09, implemented |
 | 0x02F | 2.38 continuity | user hysteresis 1..250 tenths of an ohm | 5.0 ohm | 0x02C chirp, 0x02D..0x02E | approved 2026-11-09, implemented |
+| 0x2D8 | 2.54 Bluetooth at power-on | 1 on; 0, 0xFF and any other value off (left as found) | off | none (word 0x2D8..0x2DB, no other used byte) | approved 2026-12-24, implemented |
 
 With 0x023 every byte of the three free words is used. Every offset above is in the never-accessed list of EMAP 4. The alternative locations 0x4B0..0x4CF (32
 bytes, never accessed by any code, outside `cal.bin`) would keep the settings out of a restored backup, but EMAP 9.1 item 2
@@ -1258,6 +1282,7 @@ forbids writing them, so they are not proposed. Items that need no byte: 2.7, th
 | 46 | `HY` user continuity hysteresis (after `th`) | as 45 | yes (implemented) |
 | 47 | `bAt` battery type (after the battery page 1, meter walk) | always; sub display `bAtAL` / `bAtnH` (IMP-67) | yes (implemented) |
 | 48 | `CLP` current clamp setting (after `dSP`) | DCV, ACV, DCmV and ACmV only; name on the main display, `oFF` / `1` / `10` / `100` / `1000` on the sub display (IMP-68, F-1.35) | yes (implemented) |
+| 49 | `btOFF` / `btOn` Bluetooth at power-on (after `bt`, meter walk) | always; sub display (IMP-76, F-1.54, GitHub issue 51) | yes (implemented) |
 | 32 | `n` count | MIN/MAX on | no |
 | 33 | `Sd` | MIN/MAX on | no |
 | 34, 35 | `tHI`, `tLo` | MIN/MAX on | no |
@@ -1267,7 +1292,7 @@ Items 32..35 are the MIN/MAX pages. v2.05 uses 0..12 and 100; the page dispatche
 IMP-52 (2.26) SETUP short steps two walks (`fn_08015410`).  Measurement: 0 -> 10..12 (the modes that have them) -> 22 -> 23
 (TEMP only) -> 24 -> 26 (BEEP only; then 45 -> 46 with a user code) / 37 (DCmA only) / 38 (OHM only) / 41 (CAP only) / 42 (DIODE only) / 48 (DCV, ACV, DCmV, ACmV only) -> 27 -> 28 -> 29 ->
 36 (test on) -> 30 -> 31 (tr-Ch) -> 9 -> 32 -> 33 -> 34 -> 35 (MIN/MAX on) -> 43 -> 0.  Meter (long SETUP on 43): 1 -> 47 -> 2 -> ... ->
-8 -> 20 -> 21 -> 39 -> 40 (two-part bootloader only) -> 25 -> 0.  Each new page joins one of the two chains.
+8 -> 20 -> 21 -> 49 -> 39 -> 40 (two-part bootloader only) -> 25 -> 44 -> 0.  Each new page joins one of the two chains.
 
 ## 5. Order of work and checks
 

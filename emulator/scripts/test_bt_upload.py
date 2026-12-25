@@ -90,19 +90,19 @@ def new_card(free_clusters=None):
     return card
 
 
-def open_page(image, card):
+def open_page(image, card, patch=None):
     """Emulator with `card`, Bluetooth on, SETUP page Ld shown."""
     T.Emulator.sdcard_path, T.Emulator.sdcard_mb = card, 64
-    e = T.make(image)
+    e = T.make(image, patch)
     e.command({'dial': 2})
     e.advance(3.0)
-    T.ble_on(e)                          # Bluetooth on
+    T.ble_on(e)                          # Bluetooth on (off at the start since F-1.54 unless the page btOn says on)
     e.advance(1.0)
     T.check('Bluetooth on', T.rd(e, ADDR_BLE_ENABLE) == 1)
     T.check('status frames sent before the page', status_frames(e, 1.0) > 0)
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
-    T.check('bt -> Ld (item 39), "Ld-bt"', T.rd(e, ADDR_ITEM) == 39 and T.sub_text(e) == 'LD-BT',
+    T.check('btOn / btOFF -> Ld (item 39), "Ld-bt"', T.rd(e, ADDR_ITEM) == 39 and T.sub_text(e) == 'LD-BT',
             'item %d sub %r' % (T.rd(e, ADDR_ITEM), T.sub_text(e)))
     T.check('no status frames while the page is shown', status_frames(e, 1.5) == 0)
     return e, Link(e)

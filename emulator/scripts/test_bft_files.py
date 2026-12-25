@@ -210,7 +210,7 @@ def quiet_packet(build, *args):
 
 def reopen(e):
     """Back to the page Ld from any other page (as open_page does)."""
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.check('page Ld shown again', T.rd(e, ADDR_ITEM) == 39, 'item %d' % T.rd(e, ADDR_ITEM))
     e.advance(0.5)
@@ -236,7 +236,7 @@ def run_tests(image):
         T.check('%s ended: no status frames' % name, U.status_frames(e, 1.0) == 0)
         a = f.ask(btft.list_packet, 0)
         T.check('%s ended: LIST answered' % name, status_of(a) == 0, repr(a))
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.press(e, 'SETUP', gap=0.6)                     # past Ld: another page
     item = T.rd(e, ADDR_ITEM)

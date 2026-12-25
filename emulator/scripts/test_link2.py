@@ -228,7 +228,7 @@ def page_ld(image, card, link2):
     if link2:
         e.usart2.rx_feed(C.key_frame(0xA8))
         e.advance(1.5)
-    e.m.uc.mem_write(U.ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(U.ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     e.advance(1.0)
     return e, start

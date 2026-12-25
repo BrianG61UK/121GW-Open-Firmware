@@ -201,7 +201,7 @@ def run_tests(image):
             'F9 %r RAM %d' % (vals, bat))
 
     print('T6 page Ld: STATUS 40 .. 48')
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.check('page Ld shown', T.rd(e, ADDR_ITEM) == 39, 'item %d' % T.rd(e, ADDR_ITEM))
     link = U.Link(e)
@@ -245,7 +245,7 @@ def run_tests(image):
     e.advance(0.3)
     got = ask(e, key_frame(0x95))
     T.check('0x95 now echoed only', got == key_frame(0x95), 'got %r' % got)
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.check('page Ld shown again', T.rd(e, ADDR_ITEM) == 39, 'item %d' % T.rd(e, ADDR_ITEM))
     a = link.send(btft.status_packet(40), timeout=3.0)

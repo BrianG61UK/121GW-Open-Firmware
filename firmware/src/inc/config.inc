@@ -29,7 +29,7 @@
     .equ FW_VER_C1, '-'
     .equ FW_VER_C2, '1'
     .equ FW_VER_C3, '5'
-    .equ FW_VER_C4, '3'
+    .equ FW_VER_C4, '4'
 
     @ DEBUG = 1 sets DBGMCU_CR DBG_SLEEP | DBG_STOP | DBG_STANDBY at every start as v2.05 does (0x0801BEF8).
     @ Production (0) leaves DBGMCU_CR alone so STOP is the true low-current STOP (NF-18, RM0038 30.16.3).
@@ -37,18 +37,11 @@
     .equ DEBUG, 0                       @ SWITCH DEBUG default 0 (NF-18)
     .endif
 
-    @ BLE_AT_POWERUP = 1 switches Bluetooth on at every start as a long PEAK does (ble/blcmd.s blcmd_ble_on): power-on,
-    @ every restart, the start after an update by card or Bluetooth (owner 2026-12-23: "bt on on every start", from
-    @ F-1.48).  0: off at power-up as v2.05, on only after an update over Bluetooth (sys_bt_note, IMP-53).
     @ SD_READ_ONLY = 1 leaves the card write path out of sd/sdcard.s and sd/diskio.s (block write, write wait, stop,
     @ ACMD22, disk_write, the write-timeout diagnosis): the bootloader, which only reads the card, assembles its own
     @ copies of the two files with it (bootloader/Makefile).  The firmware is built with 0.
     .ifndef SD_READ_ONLY
     .equ SD_READ_ONLY, 0                @ SWITCH SD_READ_ONLY default 0 (1 only in the bootloader's own build)
-    .endif
-
-    .ifndef BLE_AT_POWERUP
-    .equ BLE_AT_POWERUP, 1              @ SWITCH BLE_AT_POWERUP default 1 (Bluetooth on at every start)
     .endif
 
     @ MPU_GUARD = 1 makes program flash 0x08000000..0x0807FFFF and the option-byte page 0x1FF80000..0x1FF800FF

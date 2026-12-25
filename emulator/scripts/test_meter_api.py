@@ -45,7 +45,7 @@ ADDR_MEMVIEW = 0x20007FE4                            # key_mem_view
 ADDR_INTERVAL = 0x2000022C                           # set_log_interval (u16)
 ADDR_LOGGING = F.ADDR_LOGGING
 ADDR_CAL_MODE = F.ADDR_CAL_MODE
-VALID = list(range(0, 13)) + list(range(20, 49))
+VALID = list(range(0, 13)) + list(range(20, 50))      # 49 btOn / btOFF (IMP-76)
 FUNCS = [('OHM', 9, None), ('BEEP fixed', 10, 0), ('BEEP user', 10, 16), ('DIODE', 11, None), ('CAP', 12, None),
          ('DCmA', 19, None), ('DCV', 1, None)]          # DCV: the page CLP (48, IMP-68)
 
@@ -134,7 +134,7 @@ def run_tests(image):
             if not ok:
                 bad.append((item, F.status_of(a), got))
         T.check('%s: the keys reach %s; SHOW reaches exactly these, 0x22 for the rest' % (name, reach), not bad, repr(bad))
-    for item in (13, 49, 100):
+    for item in (13, 50, 100):
         a = api.ask(btft.show_packet, item)
         T.check('SHOW %d (no such page): 0x22' % item, F.status_of(a) == 0x22, repr(a))
     e.m.uc.mem_write(ADDR_MODE, bytes([9]))
@@ -228,7 +228,7 @@ def run_tests(image):
     T.check('PUT 0x018 = 1000: 0x22', F.status_of(a) == 0x22, repr(a))
 
     print('T6 the page Ld')
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.check('page Ld shown (item 39)', T.rd(e, ADDR_ITEM) == 39, 'item %d' % T.rd(e, ADDR_ITEM))
     e.advance(0.5)

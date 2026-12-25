@@ -710,6 +710,11 @@ FUNC fn_0800D190
     bl set_bat_load
     b .L0800D280
 .Lto_not_bat:
+    cmp r0, #49                             @ IMP-76: the same for Bluetooth at power-on (item 49; byte 0x2D8)
+    bne .Lto_not_btpon
+    bl set_btpon_load
+    b .L0800D280
+.Lto_not_btpon:
     cmp r0, #48                             @ IMP-68: the same for the page CLP (item 48; byte 0x020, bits 7..5, as rEL)
     bne .Lto_not_clp
     bl set_relp_load

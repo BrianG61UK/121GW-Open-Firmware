@@ -284,6 +284,12 @@ These checks confirm on hardware what the emulator cannot.
       step c.  Then the 32 KB read over Bluetooth with the companion (notify taken when offered): its time against
       the read time recorded before the change (design.md "BM-1n design" test).
 
+54. Bluetooth at power-on (F-1.54, IMP-76, GitHub issue 51): dump the EEPROM first.  Meter walk: `bt` -> `btOFF` ->
+    `Ld`.  Switch the meter off and on: no BT symbol.  On `btOFF` hold SETUP (blinks), REL (`btOn`), hold SETUP;
+    off and on: BT symbol at the start and the Companion connects without a PEAK.  Dump the EEPROM: only byte 0x2D8
+    differs from the first dump (01).  Back to `btOFF` the same way; off and on: no BT symbol.  Dump again: equal to
+    the first dump.
+
 ## After the tests
 - Dump the EEPROM once more; only the bytes of the actions you performed may differ (settings, calibration you ran).
 - To return to v2.05: flash the original image; settings and calibration stay readable (same EEPROM layout).

@@ -98,6 +98,7 @@
     .equ SET_ITEM_UH, 46                    @ IMP-64: user continuity hysteresis page HY (after th)
     .equ SET_ITEM_BATT, 47                  @ IMP-67: battery type page bAt (meter walk, between the battery page 1 and APO 2)
     .equ SET_ITEM_CLP, 48                   @ IMP-68: current clamp page CLP (DCV, ACV, DCmV, ACmV only, between dSP and Lt)
+    .equ SET_ITEM_BTPON, 49                 @ IMP-76: Bluetooth at power-on btOn / btOFF (meter walk, between bt and Ld)
     .equ SET_CONT_CODES, 18                 @ IMP-05, IMP-64: continuity threshold codes 0..17
     .equ SET_CONT_USER, 16                  @ IMP-64: the first user code (16 DNUSr, 17 UPUSr)
     .equ SET_ITEM_IN, 9                     @ v2.05's log interval page In; IMP-52: in the measurement walk after tr / Ch
@@ -145,7 +146,8 @@ FUNC fn_08015410
     @ time pages tHI (34) and tLo (35) (IMP-21); then the page SEt (item 43); on SEt to item 0.  Meter walk (from SEt by a
     @ long SETUP, key/long.s): v2.05's items 1..8 in v2.05's sequence (the ID cursor of item 8 included; IMP-67: the page
     @ bAt, item 47, between 1 and 2), on 8 to the page
-    @ bL (item 20, IMP-07), on bL to bt (21, IMP-09), on bt to Ld (39, IMP-28), on Ld to Fr (40, IMP-32, two-part
+    @ bL (item 20, IMP-07), on bL to bt (21, IMP-09), on bt to btOn / btOFF (49, IMP-76), on that to Ld (39, IMP-28), on
+    @ Ld to Fr (40, IMP-32, two-part
     @ bootloader only) or CL (25, IMP-13), on Fr to CL, on CL to the page bAcK (44, IMP-57, GitHub issue 31), on bAcK to
     @ item 0, the temperature page that starts the measurement walk.  Each step ends an edit.
     ldr.w r0, =set_item
@@ -178,6 +180,8 @@ FUNC fn_08015410
     beq .Lsn_bl
     cmp r0, #SET_ITEM_BT
     beq .Lsn_bt
+    cmp r0, #SET_ITEM_BTPON
+    beq .Lsn_btpon
     cmp r0, #SET_ITEM_BFT
     beq .Lsn_bft
     cmp r0, #SET_ITEM_FMT
@@ -326,7 +330,10 @@ FUNC fn_08015410
     movs r0, #SET_ITEM_TR
     b .Lsn_port_set
 .Lsn_bt:
-    movs r0, #SET_ITEM_BFT                  @ bt: next is Ld (IMP-28)
+    movs r0, #SET_ITEM_BTPON                @ bt: next is btOn / btOFF (IMP-76)
+    b .Lsn_port_set
+.Lsn_btpon:
+    movs r0, #SET_ITEM_BFT                  @ btOn / btOFF: next is Ld (IMP-28)
     b .Lsn_port_set
 .Lsn_bft:
     bl set_fmt_available                    @ IMP-32: Ld: next is For while the two-part bootloader is installed
@@ -1786,6 +1793,20 @@ FUNC fn_080165F4
     bl set_bat_edit                         @ up, down or save of the battery type
     b .L08016800
 .Lse_not_batt:
+    cmp r0, #SET_ITEM_BTPON                 @ IMP-76: Bluetooth at power-on btOn / btOFF (item 49)
+    bne .Lse_not_btpon
+    uxtb r4, r4
+    cmp r4, #0x0                            @ query?
+    bne .Lse_btpon_act
+    movs r0, #0x1
+    movs r5, r0                             @ query result: editable
+    b .L08016800
+.Lse_btpon_act:
+    movs r0, r4
+    uxtb r0, r0
+    bl set_btpon_edit                       @ up, down or save of the setting
+    b .L08016800
+.Lse_not_btpon:
     cmp r0, #SET_ITEM_CLP                   @ IMP-68: the current clamp page CLP (item 48)
     bne .Lse_not_clp
     uxtb r4, r4
@@ -2605,6 +2626,11 @@ FUNC fn_0801797C
     bl set_bat_draw
     b .L08017F26
 .Lsd_not_batt:
+    cmp r0, #SET_ITEM_BTPON                 @ IMP-76: Bluetooth at power-on btOn / btOFF (item 49)
+    bne .Lsd_not_btpon
+    bl set_btpon_draw
+    b .L08017F26
+.Lsd_not_btpon:
     cmp r0, #SET_ITEM_CLP                   @ IMP-68: the current clamp page CLP (item 48)
     bne .Lsd_not_clp
     bl set_clp_draw

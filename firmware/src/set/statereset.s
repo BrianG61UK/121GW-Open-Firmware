@@ -37,7 +37,8 @@
 @            v_20008087, v_200080B1, v_200080B2, v_200080C5, va_channel; the anti-hunting state and setting (ah_reset,
 @            set_relp_load: set_hunt_on; IMP-45); the current clamp ratio (set_relp_load: set_clamp_code, EEPROM 0x020 bits 7..5,
 @            IMP-68); the DIODE chirp setting and contact state (set_chirp_load, IMP-51);
-@            the battery type (set_bat_load) and the power-on battery display timer (pwr_bat_show), IMP-67; strict image: v_2000807B = 0 (OF-55)
+@            the battery type (set_bat_load) and the power-on battery display timer (pwr_bat_show), IMP-67; Bluetooth at
+@            power-on (set_btpon_load, IMP-76); strict image: v_2000807B = 0 (OF-55)
 @ Spec     : EEPROM_MAP.md 6 (boot reads, order of the calls); analysis/keys_setup.md 3; DESIGN.md 3.2 step 5
 @ Note     : Order as v2.05: read the NJU6350 (fn_0800FF18); markers 0x26 and 0x1F (fn_08010F10, fn_080104BC); board
 @            temperature offset (load_cal_record_from_eeprom(0xC8, 0)); interval, contrast, APO, temperature unit,
@@ -90,6 +91,7 @@ FUNC fn_08024DE0
     bl set_btrim_load                       @ IMP-27: battery voltage trim (EEPROM 0x02A)
     bl set_chirp_load                       @ IMP-51: DIODE contact chirp (EEPROM 0x02C); no contact state survives a STOP wake
     bl set_bat_load                         @ IMP-67: battery type (EEPROM 0x023), before the first battery reading
+    bl set_btpon_load                       @ IMP-76: Bluetooth at power-on (EEPROM 0x2D8), before sys/main.s reads it
     bl fn_08010F4C                          @ 08024E1E  load the date code from EEPROM 0x001
     bl fn_08010F8C                          @ 08024E22  load the ID number from EEPROM 0x003
     bl fn_08010BE8                          @ 08024E26  logging state reset at boot

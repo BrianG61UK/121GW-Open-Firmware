@@ -87,15 +87,14 @@ FUNC sys_main
     bl bw_boot                              @ BM-1n B2: a write left unfinished (marker 0:BLEW.RUN) repeated
     .endif
     bl sys_bootwin_begin                    @ power-on window (FUN_0800EA3A at 0x08024B66)
-    .if BLE_AT_POWERUP
-    bl blcmd_ble_on                         @ every start: Bluetooth on as a long PEAK would switch it on (F-1.48)
-    .else
+    ldr r0, =set_btpon_saved                @ IMP-76 (GitHub issue 51): the page btOn / btOFF (EEPROM 0x2D8, read by
+    ldrb r0, [r0]                           @ set_state_reset above): btOn switches Bluetooth on at every start as a
+    cbnz r0, 2f                             @ long PEAK would (F-1.48 to F-1.53 did it always); btOFF (default) as v2.05
     ldr r0, =sys_bt_note                    @ IMP-53: the start after an update over Bluetooth: Bluetooth on, so the
     ldrb r0, [r0]                           @ companion reconnects and confirms the update (bootloader DESIGN.md 6.5.1)
     cbz r0, 1f
-    bl blcmd_ble_on
+2:  bl blcmd_ble_on
 1:
-    .endif
 
     @ ---------------------------------------------------------------- main loop 0x08024B6A..0x08024DDE
     @ r4 = scratch across calls (callee-saved)

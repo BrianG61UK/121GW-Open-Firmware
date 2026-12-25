@@ -431,6 +431,10 @@ these the 121GW Companion (1.3.0 or newer) switches the meter to a second kind o
 everything in small blocks with repair bytes, each reading as a difference to the one before, so a damaged byte is
 repaired, a lost block costs only its own readings (never a wrong value) and the meter's full reading rate fits
 through the old module. Other apps and meters with the newer module are not affected.</p>
+<p><b>Bluetooth at power-on</b> (firmware F-1.54 or newer): the next page shows <span class="lcd">btOFF</span> (the
+default: Bluetooth stays off until you hold <kbd>PEAK</kbd>, as on the original) or <span class="lcd">btOn</span>
+(Bluetooth on at every start). Hold <kbd>SETUP</kbd> until it blinks, <kbd>REL</kbd> or <kbd>PEAK</kbd> to switch,
+hold <kbd>SETUP</kbd> to save; it acts from the next start.</p>
 </div><div class="pics"><figure><img src="../img/feat_bt20.png" alt=""><figcaption>20 per second.</figcaption></figure></div></div>
 
 <div class="feat" id="f-cl"><div class="txt">
@@ -603,6 +607,7 @@ menu is locked while logging and while you look at stored readings.</p>
 <tr><td><span class="lcd">00000</span></td><td>Serial number (0–99999)</td><td>all</td><td><a class="pg" href="#serial"></a></td></tr>
 <tr><td><span class="lcd">bLOFF</span></td><td>Backlight timer</td><td>all</td><td><a class="pg" href="#f-bl"></a></td></tr>
 <tr><td><span class="lcd">bt  2</span></td><td>Bluetooth speed</td><td>all</td><td><a class="pg" href="#f-bt"></a></td></tr>
+<tr><td><span class="lcd">btOFF</span></td><td>Bluetooth at power-on: off or on (btOn)</td><td>all</td><td><a class="pg" href="#f-bt"></a></td></tr>
 <tr><td><span class="lcd">Ld-bt</span></td><td>Bluetooth transfer</td><td>all</td><td><a class="pg" href="#f-transfer"></a></td></tr>
 <tr><td><span class="lcd">Fr no</span></td><td>Format the SD card</td><td>two-part bootloader only</td><td><a class="pg" href="#f-card"></a></td></tr>
 <tr><td><span class="lcd">CL 24</span></td><td>12 / 24-hour clock</td><td>all</td><td><a class="pg" href="#f-cl"></a></td></tr>
@@ -650,7 +655,8 @@ firmware updates.</p>
 <h2 id="app">Bluetooth and the Companion app</h2>
 <div class="feat"><div class="txt">
 <p>Hold <kbd>PEAK</kbd> to switch Bluetooth on (BT symbol); hold again to switch off. The meter keeps measuring and sends
-its readings. Only one device at a time: close any other Bluetooth app for the meter before using the computer app.</p>
+its readings. With the page <span class="lcd">btOn</span> (after <span class="lcd">bt</span>) Bluetooth comes on by
+itself at every start. Only one device at a time: close any other Bluetooth app for the meter before using the computer app.</p>
 <p><b>Connecting:</b> do not add (pair) the meter in the Bluetooth settings of Windows, macOS or Linux. The
 Companion finds the meter by itself; a meter that the computer has paired is kept connected by the computer and can no
 longer be found. If you added it already, remove it there, switch the meter's Bluetooth off and on (hold

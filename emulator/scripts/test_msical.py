@@ -140,7 +140,7 @@ def run_tests(image):
                 and fa[17:19] == b'\0\0', '%s MSICAL 0x%02X' % (fa[15:19].hex(' '), cal))
         T.check('C1: RTC domain left without a clock source by ck_run, LSI selected by the start-up after it',
                 e.m.rcc.rtcsel == 2, 'RTCSEL %d' % e.m.rcc.rtcsel)
-    e.m.uc.mem_write(ADDR_ITEM, bytes([21]))
+    e.m.uc.mem_write(ADDR_ITEM, bytes([49]))
     T.press(e, 'SETUP', gap=0.6)
     T.check('C1: page Ld shown', T.rd(e, ADDR_ITEM) == 39, 'item %d' % T.rd(e, ADDR_ITEM))
     link = U.Link(e)
