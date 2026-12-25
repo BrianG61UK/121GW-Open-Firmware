@@ -18,18 +18,19 @@ class Table(unittest.TestCase):
     def test_ids_codes_and_ranges(self):
         self.assertEqual(len({s.id for s in settings.TABLE}), len(settings.TABLE))
         codes = [s.code for s in settings.TABLE]
-        for c in ('bL', 'bt', 'rEL', 'tc', 'dSP', 'bH', 'LP', 'Pt', 'CL', 'BAT', 'tr', 'Ch', 'HUnt'):
+        for c in ('bL', 'bt', 'btOn', 'rEL', 'tc', 'dSP', 'bH', 'LP', 'Pt', 'CL', 'BAT', 'tr', 'Ch', 'HUnt'):
             self.assertIn(c, codes)
         for s in settings.TABLE:
             self.assertLessEqual(s.min, s.max)
             if s.choices:
                 self.assertEqual((s.min, s.max), (0, len(s.choices) - 1), s.code)
             self.assertLessEqual((s.mask << s.shift), 0xFF, s.code)
-        # bftset.s: 22 ids (0x023 F-1.34); 0x020 is one id shown as five rows (ids 0x120, 0x220, 0x320, 0x420, 0x520 the
-        # clamp of F-1.35); 0x018 is not offered
+        # bftset.s: 23 ids (0x023 F-1.34, 0x2D8 F-1.54); 0x020 is one id shown as five rows (ids 0x120, 0x220, 0x320,
+        # 0x420, 0x520 the clamp of F-1.35); 0x018 is not offered
         self.assertEqual(sorted(s.wire for s in settings.TABLE),
                          sorted([0x00F, 0x010, 0x011, 0x013, 0x014, 0x015, 0x016, 0x017, 0x01A, 0x01B, 0x01E, 0x020, 0x020,
-                                 0x020, 0x020, 0x020, 0x021, 0x022, 0x023, 0x028, 0x029, 0x02A, 0x02B, 0x02C, 0x02D, 0x02F]))
+                                 0x020, 0x020, 0x020, 0x021, 0x022, 0x023, 0x028, 0x029, 0x02A, 0x02B, 0x02C, 0x02D, 0x02F,
+                                 0x2D8]))
         self.assertEqual({s.wire for s in settings.TABLE if s.wide}, {0x02D})
         self.assertEqual({s.id for s in settings.TABLE if s.wire == 0x020}, {0x120, 0x220, 0x320, 0x420, 0x520})
         self.assertEqual({r: (s.min, s.max) for r, s in ((s.wire, s) for s in settings.TABLE if s.wire != 0x020)},

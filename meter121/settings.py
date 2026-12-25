@@ -94,6 +94,7 @@ TABLE = [
     _s(0x013, 'dSP', 'Display level', 0, 1, ['1 (steadiest)', '2 (quicker)']),
     _s(0x014, 'item 10', 'Continuity threshold (BEEP)', 0, 17, None),           # 16 DNUSr, 17 UPUSr: F-1.33 on (older: 0..15)
     _s(0x015, 'bt', 'Bluetooth frame rate', 0, 3, ['2 per second', '4 per second', '10 per second', '20 per second']),
+    _s(0x2D8, 'btOn', 'Bluetooth at power-on', 0, 1, ['off', 'on']),   # F-1.54 on (IMP-76, issue 51; older firmware does not report it, so the row is not listed)
     _s(0x016, 'item 2', 'Auto power-off disabled', 0, 1, ['no', 'yes']),
     _s(0x02B, 'APO', 'Auto power-off time', 0, 3, ['30 min', '1 min', '15 min', '60 min']),   # F-1.18 on (EEPROM 0x02B; older firmware does not report it, so the row is not listed)
     _s(0x02C, 'CHIrP', 'Diode contact chirp (DIODE)', 0, 1, ['off', 'on']),   # F-1.21 on (EEPROM 0x02C; older firmware does not report it, so the row is not listed)
