@@ -24,6 +24,10 @@
 @                does there (set_menu_enter).  Every page passed loads what it loads under the keys (no logic is
 @                copied).  At most API_STEPS steps; a page that does not exist in this function (or this state) is
 @                not reached: the meter walks back to the page it showed and answers 0x22.  Status 0, field = the item.
+@     0x1D CLKTEST   payload 1 byte: 0 = start the clock chip test, 1 = stop it (IMP-77, rtc/clktest.s); refused while
+@                logging.  Status 0, field = the test's version.
+@     0x1E CLKRESULT no payload: status 0x20 no test since power-on, 0x26 running (field = steps so far), 0 ended
+@                (field = the test's version, data = the result, 30 + 2n bytes: rtc/clktest.s header).
 @     any other type: status 3.
 @ The page Ld (bft_packet) also takes WHERE and SHOW (its own GET / PUT stay as they were).
 @ Refusals (status 3): calibration mode and a restart due (every type but WHERE); for PUT and SHOW also logging, the MEM
@@ -54,6 +58,8 @@
     .equ API_T_PUT,         0x17
     .equ API_T_WHERE,       0x1B
     .equ API_T_SHOW,        0x1C
+    .equ API_T_CLKTEST,     0x1D            @ IMP-77: clock test start (payload 0) / stop (payload 1)
+    .equ API_T_CLKRESULT,   0x1E            @ IMP-77: clock test result
     .equ API_ST_NOTALLOWED, 3
     .equ API_ST_ARG,        0x22
     .equ API_ITEM_SET,      43              @ the page SEt (set/menu.s)
@@ -153,7 +159,15 @@ FUNC api_request
     ldrb r0, [r0]
     cmp r0, #0
     bne .Lar_refuse                         @ calibration mode: no settings, no pages
-    cmp r4, #API_T_GET
+    cmp r4, #API_T_CLKTEST
+    bne 6f
+    bl ct_api_test                          @ IMP-77: clock test start / stop (rtc/clktest.s; refuses while logging)
+    b .Lar_reply
+6:  cmp r4, #API_T_CLKRESULT
+    bne 7f
+    bl ct_api_result                        @ IMP-77: clock test result (rtc/clktest.s)
+    b .Lar_reply
+7:  cmp r4, #API_T_GET
     bne 2f
     cmp r5, #0
     beq .Lar_refuse                         @ the page Ld routes GET itself (bfx_request)

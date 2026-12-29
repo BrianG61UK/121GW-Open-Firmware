@@ -305,6 +305,7 @@ FUNC sys_clock_select
     .global fn_0801BF1A
     .thumb_set fn_0801BF1A, sys_clock_select
     push {r4, lr}
+    bl ct_abort_clock                       @ IMP-77: the run clock changes: a running clock test ends (r0-r3 kept)
     uxtb r4, r0                             @ v2.05 0x0801BF1E
     cbnz r4, .Lscs_sd                       @ non-zero: SD clock (0x0801BF22)
     @ run clock

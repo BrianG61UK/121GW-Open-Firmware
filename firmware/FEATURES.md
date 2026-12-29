@@ -1229,6 +1229,38 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   `test_bt_upload.py`, `test_link2.py`, `test_ble_rate.py`, `test_cont_user.py`, `test_xdiag.py`, `test_msical.py`,
   `test_backlight_timer.py`: Bluetooth switched on by a long PEAK only while it is off).
 
+### 2.55 Clock chip test, run only when an app starts it (IMP-77, F-1.55, both builds; GitHub issue 52)
+- Request (GitHub issue 52: the time on the SETUP pages runs 4 to 5 times slow on one meter; owner 2026-12-29): a Clock
+  test button in the apps, and the test also in the meter, active only while an app runs it and off after it, a full
+  test of the clock chip.
+- The chip: NJU6350 U7 with its own crystal X4 (32.768 kHz); its FOUT pin is not connected, so the test times the
+  seconds register.  The test only reads the chip: a write stops its timer and clears its divider (datasheet).
+- Meter API (`ble/bfapi.s`, on every screen; page Ld routes 0x1D / 0x1E as 0x1B): type 0x1D CLKTEST, payload 0 start
+  (a start while a test runs starts it again), 1 stop; refused with status 3 while logging (a card session switches
+  the run clock), status 0x22 for any other payload.  Type 0x1E CLKRESULT: status 0x20 before any test since power-on,
+  0x26 with the steps counted so far while it runs, 0 with the result once it has ended.
+- Registers: at the start the seven time registers are read twice; a pair that differs is read once more, a pair that
+  still differs counts as a mismatch, a value outside its BCD range as invalid.  Day of week keeps 4 bits; its bit 3
+  (DC) is the chip's low-supply flag.
+- Speed: `ct_step` runs right after the 10 ms seconds read of `sys/main.s` step 4 and timestamps each change of the
+  seconds register with its own TIM2 tick counter (`ct_ticks`, counted by `sys/isr_tim2.s` only while a test runs)
+  and TIM2_CNT: one count is 261 MSI cycles, converted with the MSI frequency `sys/msical.s` found against the 4 MHz
+  crystal (nominal 4194304 Hz when it has none).  60 seconds are timed; each step is checked to be the next second.
+- Ends: 60 steps; no change for 5 s (stopped, or more than 5 times slow); 150 s in all; stopped by the app; the run
+  clock switched (`sys/clock.s` `sys_clock_select`); the chip written (`rtc/nju6350.s` `fn_0801016C`: the apps' clock
+  setting, the date and time pages); the meter went to STOP (`pwr/poweroff.s`).  After the end nothing runs: the only
+  cost outside a test is one load and compare in `ct_step` and in `ct_tim_tick`.
+- Result: 30 bytes plus 2 per step (150 at most), layout in the header of `rtc/clktest.s`: end reason, steps, steps
+  that were not the next second, steps longer than 1.5 s, mismatches, invalid values, DC, the registers, the run clock
+  status and frequency, the total in TIM2 counts, longest and shortest step, largest gap between two main loop passes,
+  each step in ms.
+- Nothing is written to the clock chip, the EEPROM or the flash; the variables are in `.bss_port.clktest`, clear of the
+  calibration, serial and option RAM below 0x200080FC.
+- Apps (companion 1.3.15, iPhone 1.3.8, Android 1.2.9): a Clock test button; a notice to leave the meter alone while
+  it runs (up to 3 minutes), then the verdict (normal within 3 %, slow, fast or stopped, with the other findings) and an
+  anonymised log file for a GitHub issue; the apps also count the chip's seconds against their own clock.
+- Emulator: `emu/nju6350.py` test controls (rate, halted, a skipped second), `test_clock_test.py` T1..T10.
+
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|
 | 0x00F | 2.8 thermocouple | 0 K, 1 J, 2 T, 3 N, 4 R, 5 S | K | 0x00C..0x00E rotary memory | approved, implemented |

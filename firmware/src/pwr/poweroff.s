@@ -41,6 +41,7 @@ pwr_ble_was_on: .space 1
 @ -----------------------------------------------------------------------------
 FUNC enter_stop_and_reinit
     push {r4, lr}
+    bl ct_abort_sleep                       @ IMP-77: STOP freezes the time base: a running clock test ends
     @ "-oFF-" and the 1 s beep (v2.05 pe7_on_blocking_100_ticks 0x08024ECC)
     bl bzb_off_beep_start
 .Lesr_beep:

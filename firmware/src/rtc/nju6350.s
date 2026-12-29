@@ -359,6 +359,7 @@ ENDFUNC fn_0801013E
 @ -----------------------------------------------------------------------------
 FUNC fn_0801016C
     push {r7, lr}                           @ 0801016C
+    bl ct_abort_write                       @ IMP-77: a write stops the chip's timer: a running clock test ends
     ldr.w r0, =rtc_year                     @ 0801016E
     ldrb r1, [r0, #0x0]                     @ 08010170  r1 = rtc_year
     movs r0, #0x2                           @ 08010172

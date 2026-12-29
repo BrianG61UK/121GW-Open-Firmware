@@ -43,6 +43,7 @@ FUNC sys_tim2_isr
     movs r1, #TIM_SR_UIF
     mov r0, #TIM2_BASE
     bl fn_0802099E                          @ clear the update flag (0x08024294)
+    bl ct_tim_tick                          @ IMP-77: the clock test's own tick count, only while a test runs (rtc/clktest.s)
     movs r0, #1
     ldr r1, =v_200080D0
     strb r0, [r1]                           @ 10 ms flag (0x0802429E)

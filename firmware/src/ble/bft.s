@@ -1423,6 +1423,10 @@ LFUNC bft_packet
     pop {r4-r7, pc}
 7:  cmp r0, #0x1B
     beq 8f
+    cmp r0, #0x1D                           @ IMP-77: the clock test start / stop and result on the page Ld too
+    beq 8f
+    cmp r0, #0x1E
+    beq 8f
     cmp r0, #0x1C
     bne 1f
 8:  movs r1, #0                             @ IMP-65: WHERE and SHOW of the meter API on the page Ld too (ble/bfapi.s);

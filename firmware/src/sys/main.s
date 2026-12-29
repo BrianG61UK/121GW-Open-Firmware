@@ -134,6 +134,7 @@ FUNC sys_main
     bl fn_0800ED64                          @ counter preset (0x08024BB4)
     bl fn_0800D664                          @ UI timers (0x08024BB8)
     bl fn_080100C4                          @ RTC seconds (0x08024BBC)
+    bl ct_step                              @ IMP-77: the clock test, returns at once unless an app started one
     ldr r1, =rtc_blink_request              @ NF-11: drawing requested by sys_tim2_isr (v2.05 draws in IRQ28,
     ldrb r0, [r1]                           @ 0x080246FC)
     cbz r0, .Lmain_step5

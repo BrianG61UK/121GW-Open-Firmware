@@ -261,6 +261,22 @@ Nothing is written to the card except the deletes you confirm.  While the compan
   diagnosis** on, the report has a section "meter clock": the clock as found, after the trim, and the resulting serial
   speed. Nothing to set; nothing is stored.
 
+## Clock test (F-1.55 or newer)
+
+- **What it is for:** a problem report about the meter's clock (the time on the SETUP pages and in the log), for example
+  a clock that runs slow (GitHub issue 52).
+- **How:** press **Clock test** on the METER page of the 121GW Companion 1.3.15, the iPhone app 1.3.8 or the Android
+  app 1.2.9. A notice asks you to leave the meter on and connected and not to touch the meter or the app until the
+  test is done (up to 3 minutes). Logging must be off. A second notice gives the verdict and the app saves (Companion)
+  or offers to share (phones) the log file `121GW-clocktest-<date>_<time>.txt` to attach to a GitHub issue.
+- **What the meter does:** it reads the clock chip's seven time registers twice and checks them, then times 60 of the
+  chip's seconds against its own run clock, which it trimmed against its 4 MHz crystal at power-on. The verdict is
+  normal within 3 %, otherwise slow, fast or stopped; the log also names registers that read wrong and the chip's
+  low-supply flag (its backup cell). The app counts the chip's seconds against its own clock at the same time.
+- **On the meter:** the test runs only while an app runs it and ends by itself; setting the clock, a card session or
+  sleep ends it early (run it again). It only reads the clock chip; nothing is written to the chip, the EEPROM or the
+  flash. Older firmware: the app says the test needs F-1.55 or newer.
+
 ## Old Bluetooth module (link 2, F-1.31 or newer)
 
 Early meters (v.01 boards, Bluegiga BLE112-A module) damage single bytes on the Bluetooth link and carry only about 150

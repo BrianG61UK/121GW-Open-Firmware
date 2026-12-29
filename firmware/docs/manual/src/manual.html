@@ -547,6 +547,24 @@ serial line from the measurement. The section shows the clock as found, the cloc
 serial speed. Nothing needs to be set and nothing is stored.</p>
 </div></div>
 
+<div class="feat" id="f-clocktest"><div class="txt">
+<h3>Clock test</h3>
+<p class="where"><b>Where:</b> Companion app, METER view; iPhone and Android app, Meter page · firmware F-1.55 or newer</p>
+<p>For a problem report about the meter's clock, for example a time on the SETUP pages that runs slow. The meter
+checks its clock chip and times 60 of its seconds against its own crystal-trimmed clock, while the app counts the same
+seconds against its own clock.</p>
+<ol class="steps">
+<li>Switch logging off and connect the app.</li>
+<li>Click <b>Clock test</b>. Leave the meter on and connected and do not touch the meter or the app until the test is
+done (up to 3 minutes).</li>
+<li>The app shows the verdict (normal, slow, fast or stopped, and what else it found) and saves the log file
+<b>121GW-clocktest-</b>date_time<b>.txt</b> (Companion: in the recordings folder; phones: Share). Attach it to the
+GitHub issue.</li>
+</ol>
+<p>The test runs only while the app runs it and ends by itself. Setting the clock, a card session or sleep ends it
+early: run it again. The meter only reads its clock chip; nothing is written to the chip or stored.</p>
+</div></div>
+
 <h3 id="f-backup">Protected calibration backup</h3>
 <p>A calibration backup (cal.bin) can only be restored into the meter it came from. Another meter's file is refused and
 nothing changes. Holding MEM a bit too long while switching on no longer starts logging instead of the backup menu.

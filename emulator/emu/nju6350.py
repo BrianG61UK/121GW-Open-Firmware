@@ -71,6 +71,9 @@ class NJU6350:
         self._wall = None
         self._phase = Fraction(0)
         self._logged = set()
+        self.rate = Fraction(1)            # test controls: chip seconds per emulated second
+        self.halted = False                # oscillator stopped
+        self._skip = 0                     # extra seconds added at the next count
 
     # ------------------------------------------------------------------ connection to the board
     def attach(self, m, ce, clk, data):
@@ -122,13 +125,32 @@ class NJU6350:
         port, p = pin
         return port.pad_level(p)
 
+    # ------------------------------------------------------------------ test controls (clock test, IMP-77)
+    def set_rate(self, rate):
+        """Chip seconds per emulated second (1 = a good crystal, 0.25 = four times slow); from now on."""
+        self._advance()
+        self.rate = Fraction(rate)
+
+    def set_halted(self, halted):
+        """A stopped oscillator: the registers stop counting until released; the time stopped is lost."""
+        self._advance()
+        self.halted = bool(halted)
+        if self.m is not None:
+            self._div0 = self.m.elapsed_s()
+
+    def skip_seconds(self, k):
+        """The next count of the timer adds k seconds more (a counter that jumps)."""
+        self._skip += int(k)
+
     def _advance(self):
         """Add the seconds that elapsed since the divider was last cleared (the timer is stopped while writing)."""
-        if self._stopped or self.m is None:
+        if self._stopped or self.m is None or self.halted:
             return
-        n = math.floor(self.m.elapsed_s() - self._div0)
+        n = math.floor((self.m.elapsed_s() - self._div0) * self.rate)
         if n > 0:
-            self._div0 += n
+            self._div0 += Fraction(n) / self.rate
+            n += self._skip
+            self._skip = 0
             self._advance_secs(n)
 
     def _advance_secs(self, n):
