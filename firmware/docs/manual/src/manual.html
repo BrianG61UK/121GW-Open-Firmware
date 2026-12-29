@@ -635,6 +635,12 @@ menu is locked while logging and while you look at stored readings.</p>
 </ol>
 <p>During logging most keys are locked so nothing changes by accident; backlight and Bluetooth still work. With low
 batteries logging won't start or stops (<span class="lcd">LoBAt</span>).</p>
+<p>Logging keeps the range the meter is on when it starts, in every function, as the original firmware does: auto-ranging
+is off until logging stops. A reading above that range shows <span class="lcd">OFL</span>. This keeps the log
+consistent: the MEM view shows every reading with the decimal point and unit of that range, and the maximum and minimum
+at the end of the file compare readings of one range.</p>
+<div class="tip"><b>Tip</b>Before you start, press <kbd>RANGE</kbd> to choose a range that covers the highest reading you
+expect (for 170 Hz the range up to 1 kHz).</div>
 <div class="tip"><b>Tip</b>Stop logging before you switch off or take the card out, so the last readings are saved.</div>
 </div><div class="pics"><figure><img src="../img/func_logging.png" alt=""><figcaption>Logging.</figcaption></figure></div></div>
 <h3>The files</h3>

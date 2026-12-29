@@ -154,7 +154,13 @@ or not.
 
 ## Logging trigger
 
-Logging to the SD card is started and stopped as before (hold **MEM**). The page `tr` chooses when a record is written:
+Logging to the SD card is started and stopped as before (hold **MEM**). Logging keeps the range the meter is on when
+it starts, in every function, as the original firmware does: auto-ranging is off until logging stops and a reading above
+that range shows `OFL`. The MEM view shows every reading with the decimal point and unit of that range, and the maximum
+and minimum at the end of the file compare readings of one range. Choose a range with **RANGE** before starting that
+covers the highest reading expected.
+
+The page `tr` chooses when a record is written:
 
 - `tr-In` (default, as the original): every interval (page `In`, seconds; 0 = about 5 records per second).
 - `tr-Ch`: when the reading has changed by at least the threshold of the page `Ch` (1 to 255 counts, in the last digit
