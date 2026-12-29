@@ -552,7 +552,7 @@ footer .r { color: var(--ink-3); white-space: nowrap; }
           <button class="sm pri" id="f-go" disabled>Install file</button></div>
         <div class="path instnote" id="inst-note"></div>
       </div>
-      <div class="card"><div class="eng">Diagnostics<span class="sp"></span><button class="sm" id="diag-read">Read</button><button class="sm" id="diag-save">Save report</button></div>
+      <div class="card"><div class="eng">Diagnostics<span class="sp"></span><button class="sm" id="diag-read">Read</button><button class="sm" id="diag-save">Save report</button><button class="sm" id="ct-go">Clock test</button></div>
         <div class="body"><div class="path" id="diag-file" style="margin:0 0 8px"></div>
                     <div class="diag" id="diagvals"></div>
           <pre id="diagtext">—</pre></div></div>
@@ -691,6 +691,12 @@ footer .r { color: var(--ink-3); white-space: nowrap; }
   <div class="eng">Formatting the SD card</div>
   <p id="fp-text"></p>
   <div class="btns" style="margin-top:0;justify-content:flex-end"><button id="fp-ok" class="pri" disabled>OK</button></div>
+</div></div>
+
+<div class="confirm" id="ctprog"><div class="box">
+  <div class="eng" id="ct-title">Clock test</div>
+  <p id="ct-text" style="white-space:pre-line"></p>
+  <div class="btns" style="margin-top:0;justify-content:flex-end"><button id="ct-ok" class="pri" disabled>OK</button></div>
 </div></div>
 
 <footer><span id="msg">Meter on, Bluetooth on (hold PEAK), other Bluetooth apps closed.</span><span class="r num" id="sline"></span></footer>
@@ -1319,6 +1325,39 @@ $('diag-save').onclick = () => send('save_report').then(j => {
   say('report saved: ' + j.name);
 }).catch(fail);
 
+// the clock test (firmware F-1.55 on, clocktest.py): a notice while it runs, a second one with the verdict and the log
+let ctJob = null;
+const CT_RUNNING = 'Clock test running. Leave the meter on and connected, and do not touch the meter or this program ' +
+  'until it is done (up to 3 minutes).';
+$('ct-go').onclick = async () => {
+  $('ct-title').textContent = 'Clock test running';
+  setText($('ct-text'), CT_RUNNING);
+  $('ct-ok').disabled = true; $('ctprog').classList.add('show');
+  try { ctJob = (await send('clock_test')).job; }
+  catch (e) {
+    ctJob = null; $('ct-title').textContent = 'Clock test not started';
+    setText($('ct-text'), e && e.message ? e.message : String(e)); $('ct-ok').disabled = false;
+  }
+};
+$('ct-ok').onclick = () => $('ctprog').classList.remove('show');
+function drawClockTest(T) {
+  if (ctJob === null || !T) return;
+  if (T.done_job < ctJob) {
+    setText($('ct-text'), CT_RUNNING + ' ' + T.steps + ' of 60 seconds timed, ' + Math.round(T.elapsed) + ' s gone.');
+    return;
+  }
+  ctJob = null;
+  $('ct-title').textContent = 'Clock test done';
+  const lines = [];
+  if (T.error) lines.push('The test did not finish: ' + T.error);
+  if (T.verdict) lines.push(T.verdict);
+  for (const f of T.findings || []) lines.push(f);
+  if (T.name) lines.push('Saved ' + T.name + ' in the recordings folder: attach it to the GitHub issue.');
+  setText($('ct-text'), lines.join('\n'));
+  $('ct-ok').disabled = false;
+  say('clock test done' + (T.name ? ': ' + T.name : ''), !!T.error);
+}
+
 // ---------------------------------------------------------------- METER: info, clock, update
 let syncing = false, upStart = null;
 $('sync').onclick = async () => {
@@ -1754,6 +1793,7 @@ function render() {
   const bs = [...document.querySelectorAll('.band.show')].map(e => e.id).join();
   if (bs !== bandSig) { bandSig = bs; requestAnimationFrame(fitZoom); }   // a notice came or went: the height changed
   if (state.prefs) setTheme(state.prefs.theme);
+  drawClockTest(state.clocktest);                      // on every view: the done notice comes wherever the user is
   const L = state.link || {state: 'idle'}, S = state.session || {stats: {}, trend: []}, M = state.meter || {};
   const U = state.update || {state: 'none'};
   drawHeader(L, M, S, state.now);

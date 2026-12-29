@@ -94,6 +94,12 @@ class FakeMeter:
         self.item = 0                                  # set_item: the SETUP page shown (39 is page Ld)
         self.where_flags = 0                           # WHERE flags bits 1..6 (bit 0 follows on_ld)
         self.edit = 0                                  # set_edit
+        self.clock_fw = False                          # firmware F-1.55: the clock test 0x1D / 0x1E (rtc/clktest.s)
+        self.ct_state = 0                              # 0 never run, 1 running, 2 ended
+        self.ct_polls = 3                              # result requests answered "running" before the end
+        self.ct_steps = 0
+        self.ct_result = b''                           # the result bytes of the end
+        self.ct_silent = False                         # the meter stops answering the clock test
         self.show_ld_late = False                      # True: SHOW 39 is answered, but page Ld never answers a status request
         self.unreachable = set()                       # items SHOW answers 0x22 for (no such page in this function)
         self.lose_show_answers = 0                     # SHOW answers to lose (the page changes, the answer does not arrive)
@@ -137,6 +143,8 @@ class FakeMeter:
             return
         if self.api_fw and pkt[:3] in (b'\xB5\x5B\x1B', b'\xB5\x5B\x1C') and self._api(pkt):
             return
+        if self.clock_fw and pkt[:3] in (b'\xB5\x5B\x1D', b'\xB5\x5B\x1E') and self._clock_test(pkt):
+            return
         if not self.on_ld and not (self.api_fw and pkt[2:3] in (b'\x16', b'\x17')):   # F-1.33: GET / PUT everywhere
             return
         if pkt[:2] != b'\xB5\x5B' or frames.crc16(pkt[2:-2]) != pkt[-2] | pkt[-1] << 8:
@@ -165,6 +173,35 @@ class FakeMeter:
         if self.damage_rate and self.rng.random() > (1.0 - self.damage_rate) ** len(pkt):
             return                                     # one byte of it damaged: the reassembler drops the answer
         self._out(pkt)
+
+    def _clock_test(self, pkt):
+        """CLKTEST / CLKRESULT as rtc/clktest.s answers them: True when the packet was taken."""
+        if frames.crc16(pkt[2:-2]) != pkt[-2] | pkt[-1] << 8:
+            return False
+        rtype, seq, n = struct.unpack_from('<BHB', pkt, 2)
+        payload = pkt[6:6 + n]
+        self.sent.append((rtype, payload))
+        if self.ct_silent:
+            return True
+        if rtype == 0x1D:
+            if self.where_flags & 0b10:                # logging
+                self._out(card.answer_packet(seq, card.ST_NOT_NOW, 0, b''))
+            elif payload not in (b'\x00', b'\x01'):
+                self._out(card.answer_packet(seq, 0x22, 0, b''))
+            else:
+                if payload == b'\x00':
+                    self.ct_state, self.ct_steps = 1, 0
+                self._out(card.answer_packet(seq, card.ST_OK, 1, b''))
+            return True
+        if self.ct_state == 0:
+            self._out(card.answer_packet(seq, 0x20, 0, b''))
+        elif self.ct_state == 1 and self.ct_steps < self.ct_polls:
+            self.ct_steps += 1
+            self._out(card.answer_packet(seq, 0x26, self.ct_steps, b''))
+        else:
+            self.ct_state = 2
+            self._out(card.answer_packet(seq, card.ST_OK, 1, self.ct_result))
+        return True
 
     def _api(self, pkt):
         """WHERE / SHOW as ble/bfapi.s answers them (on every screen, page Ld included): True when answered."""

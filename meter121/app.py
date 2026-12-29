@@ -18,7 +18,7 @@ import time
 import webbrowser
 from contextlib import contextmanager
 
-from . import card, clock, derived, diag, display, eventlog, frames, install, keys, module_ops, paths, record, releases, report, transfer
+from . import card, clock, clocktest, derived, diag, display, eventlog, frames, install, keys, module_ops, paths, record, releases, report, transfer
 from . import settings as meter_settings
 from .link import MeterLink
 from . import server
@@ -201,6 +201,10 @@ class Companion:
         self.l2c = {'on': False}                         # link 2 of this connection (IMP-62): on, pace index, clean windows
         self._readz_probe = None                         # READZ support found by asking when the version is unknown
         self.xdiag = {'state': 'not read'}
+        # the clock test (firmware F-1.55 on, clocktest.py): the page shows the running notice while busy and the
+        # verdict and the saved file once done_job reaches job
+        self.clocktest_st = {'busy': False, 'steps': 0, 'elapsed': 0.0, 'verdict': '', 'findings': [], 'file': '',
+                             'name': '', 'error': None, 'job': 0, 'done_job': 0}
         self._hb_quiet = False                           # IMP-56: no heartbeat bytes (a disconnect by the user is under way)
         self._hb_run = True                              # the heartbeat thread works (tests drive _hb_step themselves)
         self.hb = {'sent': 0, 'probes': 0, 'dead': 0}    # heartbeat bytes sent, probes made, links found dead
@@ -1466,6 +1470,101 @@ class Companion:
         v = releases.version_of_meter(self.version)
         return self.fw_kind == 'fast' and v is not None and v >= API_MIN_VERSION
 
+    def _clocktest_supported(self):
+        """True when the meter (F-1.55 or newer, fast firmware) runs the clock test (IMP-77, rtc/clktest.s)."""
+        v = releases.version_of_meter(self.version)
+        return self.fw_kind == 'fast' and v is not None and v >= clocktest.MIN_VERSION
+
+    def clock_test_start(self):
+        """Start the clock test in a thread; the page follows state.clocktest.  RuntimeError when the meter cannot run
+        it or a test already runs."""
+        st = self.clocktest_st
+        if not self._clocktest_supported():
+            raise RuntimeError('the clock test needs firmware F-1.55 or newer (this meter: %s); update the firmware '
+                               'first' % (self.version or 'unknown'))
+        if st['busy']:
+            raise RuntimeError('the clock test is already running')
+        if self.link.state != 'connected':
+            raise RuntimeError('not connected to a meter')
+        st['job'] += 1
+        job_no = st['job']
+        st.update(busy=True, steps=0, elapsed=0.0, verdict='', findings=[], file='', name='', error=None)
+        threading.Thread(target=self._clock_test_run, args=(job_no,), name='clocktest', daemon=True).start()
+        return {'ok': True, 'job': job_no}
+
+    def _clock_test_run(self, job_no):
+        st = self.clocktest_st
+        samples, result, error = [], None, None
+        t0 = time.monotonic()
+        try:
+            with self._ops('clock test', need_desk=False, wait=LINK_WAIT) as (_, client):
+                try:
+                    s, _, _ = client.request(clocktest.T_CLKTEST, clocktest.START, timeout=SHOW_WAIT, retries=2,
+                                             answer=card.ANSWER_HEAD)
+                except card.CardError as e:
+                    raise RuntimeError('the meter did not answer the start of the clock test (%s)' % e) from e
+                if s == clocktest.ST_NOTNOW:
+                    raise RuntimeError('the meter cannot run the clock test now: stop logging first (or leave calibration mode, or wait '
+                                       'for its restart)')
+                if s != 0:
+                    raise RuntimeError('the meter refused the clock test (status %d)' % s)
+                self.event('clock test started')
+                while True:
+                    now = time.monotonic()
+                    st['elapsed'] = now - t0
+                    if now - t0 > clocktest.APP_LIMIT_S:
+                        raise RuntimeError('the meter did not finish the clock test within %d s' % clocktest.APP_LIMIT_S)
+                    try:
+                        s, field, data = client.request(clocktest.T_CLKRESULT, timeout=SHOW_WAIT, retries=2,
+                                                        answer=card.ANSWER_HEAD + clocktest.RESULT_MAX)
+                    except card.CardError as e:
+                        raise RuntimeError('the meter stopped answering during the clock test (%s)' % e) from e
+                    if s == clocktest.ST_BUSY:
+                        samples.append((time.monotonic(), field))
+                        st['steps'] = field
+                    elif s == clocktest.ST_DONE:
+                        result = clocktest.decode(data)
+                        break
+                    else:
+                        raise RuntimeError('the meter answered the clock test result with status %d' % s)
+                    time.sleep(clocktest.POLL_S)
+        except (RuntimeError, ValueError, OSError) as e:
+            error = str(e)
+        except Exception as e:                           # noqa: BLE001 - a bug must reach the page, not die in the thread
+            error = 'internal error: %r' % (e,)
+        try:
+            path = self._clock_test_save(result, samples, error)
+            st['file'], st['name'] = path, os.path.basename(path)
+        except OSError as e:
+            error = (error + '; ' if error else '') + 'the log could not be saved (%s)' % e
+        if result is not None:
+            st['verdict'], st['findings'] = clocktest.verdict(result)
+        st['error'] = error
+        self.event('clock test: %s' % (('failed: ' + error) if error else st['verdict']))
+        st['busy'] = False
+        st['done_job'] = job_no
+
+    def _clock_test_save(self, result, samples, error):
+        """Write the clock test log into the recordings folder; returns its path."""
+        now = time.time()
+        out = ['121GW Companion clock test',
+               'written      %s' % time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)),
+               'companion    %s' % report.app_version(),
+               'system       %s' % report.system_text(),
+               'firmware     %s (%s)' % (self.version or '-', self.fw_kind),
+               '']
+        if error:
+            out.append('error        %s' % error)
+        if result is not None:
+            out.extend(clocktest.log_lines(result, samples, frames.MCLOCK_STATUS))
+        elif samples:
+            out.append('program      %d steps counted by the meter before the end' % samples[-1][1])
+        os.makedirs(self.folder, exist_ok=True)
+        path = os.path.join(self.folder, time.strftime('121GW-clocktest-%Y-%m-%d_%H-%M-%S.txt', time.localtime(now)))
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(report.anonymise('\n'.join(out) + '\n'))
+        return path
+
     def _where(self, client):
         """The meter's WHERE answer: {'dial', 'mode', 'item', 'edit', 'flags'} (ble/bfapi.s); RuntimeError without one."""
         try:
@@ -2020,6 +2119,8 @@ class Companion:
                 'staged': self._staged_summary(),
                 'last_transfer': self.last_transfer,
                 'clock': self.clock,
+                'clocktest': dict(self.clocktest_st, findings=list(self.clocktest_st['findings']),
+                                  supported=self._clocktest_supported()),
                 'session': self.session.snapshot(since),
                 'folder': self.folder,
                 'recordings': self.recordings(),
@@ -2152,6 +2253,8 @@ class Companion:
             return self.set_pref(self._arg(c, 'prefs_set', 'key'), self._arg(c, 'prefs_set', 'value'))
         if 'prefs_reset' in c:
             return self.reset_prefs()
+        if 'clock_test' in c:
+            return self.clock_test_start()
         if 'save_report' in c:
             path = report.save(self, self.folder)
             return {'ok': True, 'path': path, 'name': os.path.basename(path)}
