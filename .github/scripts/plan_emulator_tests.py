@@ -80,6 +80,9 @@ SCRIPTS = {
     # min / max scripts
     'test_log_va.py': CARD + ['firmware/src/mva/', 'firmware/src/mode/', 'emulator/scripts/test_log_trigger.py',
                               'emulator/scripts/test_log_minmax_time.py'],
+    # autorange while logging, page LrnG / LAuto, MEM view per record, MIN/MAX by value (IMP-78, issue 53)
+    'test_log_autorange.py': CARD + ['firmware/src/ar/', 'firmware/src/set/', 'firmware/src/ui/', 'firmware/src/key/',
+                                     'firmware/src/mode/', 'emulator/scripts/test_log_trigger.py'],
     'test_buzzer_off.py':['firmware/src/bzb/', 'firmware/src/mres/', 'firmware/src/pwr/', 'firmware/src/set/'],
     'test_heartbeat.py': CAREFUL,
     'test_power_pairs.py': ['firmware/src/cal/', 'firmware/src/pwr/', 'firmware/src/ui/'],

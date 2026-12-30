@@ -274,7 +274,7 @@ ENDFUNC api_where
 @ -----------------------------------------------------------------------------
 @ api_valid - is the item a page SHOW may look for
 @ In       : r0 = item
-@ Out      : r0 = 1 yes (0 .. 12 or 20 .. 49), 0 no (13 .. 19, 50 and above: no such page; 100 the MEM view)
+@ Out      : r0 = 1 yes (0 .. 12 or 20 .. 50), 0 no (13 .. 19, 51 and above: no such page; 100 the MEM view)
 @ Clobbers : flags
 @ -----------------------------------------------------------------------------
 LFUNC api_valid
@@ -282,7 +282,7 @@ LFUNC api_valid
     bls 1f
     cmp r0, #20
     blo 2f
-    cmp r0, #49                             @ IMP-76: the page btOn / btOFF (item 49, meter walk)
+    cmp r0, #50                             @ IMP-78: the page LrnG / LAuto (item 50, measurement walk)
     bhi 2f
 1:  movs r0, #1
     bx lr

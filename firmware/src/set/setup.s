@@ -99,6 +99,7 @@
     .equ SET_ITEM_BATT, 47                  @ IMP-67: battery type page bAt (meter walk, between the battery page 1 and APO 2)
     .equ SET_ITEM_CLP, 48                   @ IMP-68: current clamp page CLP (DCV, ACV, DCmV, ACmV only, between dSP and Lt)
     .equ SET_ITEM_BTPON, 49                 @ IMP-76: Bluetooth at power-on btOn / btOFF (meter walk, between bt and Ld)
+    .equ SET_ITEM_LRNG, 50                  @ IMP-78: autorange while logging LrnG / LAuto (after tr / Ch, before In)
     .equ SET_CONT_CODES, 18                 @ IMP-05, IMP-64: continuity threshold codes 0..17
     .equ SET_CONT_USER, 16                  @ IMP-64: the first user code (16 DNUSr, 17 UPUSr)
     .equ SET_ITEM_IN, 9                     @ v2.05's log interval page In; IMP-52: in the measurement walk after tr / Ch
@@ -141,7 +142,8 @@ FUNC fn_08015410
     @ IMP-25) in OHM (mode 9), HUnt (item 41, IMP-45) in CAP (mode 12), CHIrP (item 42, IMP-51) in DIODE (mode 11), CLP
     @ (item 48, IMP-68) in DCV, ACV, DCmV and ACmV (modes 1..4), else to
     @ the limit pages Lt, Lo, HI (27..29, IMP-20); on bH, LP, Pt, HUnt, CHIrP and CLP to Lt; on HI to the verdict page (36)
-    @ while the test is on; then the logging pages tr (30) and, with tr-Ch, Ch (31) (IMP-21), then In (v2.05 item 9, its
+    @ while the test is on; then the logging pages tr (30) and, with tr-Ch, Ch (31) (IMP-21), then LrnG / LAuto (item 50,
+    @ IMP-78), then In (v2.05 item 9, its
     @ edit buffer loaded as v2.05 does); then, while MIN/MAX is on, the statistics page n (item 32, IMP-14), Sd (33), the
     @ time pages tHI (34) and tLo (35) (IMP-21); then the page SEt (item 43); on SEt to item 0.  Meter walk (from SEt by a
     @ long SETUP, key/long.s): v2.05's items 1..8 in v2.05's sequence (the ID cursor of item 8 included; IMP-67: the page
@@ -182,6 +184,8 @@ FUNC fn_08015410
     beq .Lsn_bt
     cmp r0, #SET_ITEM_BTPON
     beq .Lsn_btpon
+    cmp r0, #SET_ITEM_LRNG
+    beq .Lsn_to_in                          @ LrnG / LAuto: the page In (IMP-78)
     cmp r0, #SET_ITEM_BFT
     beq .Lsn_bft
     cmp r0, #SET_ITEM_FMT
@@ -228,11 +232,11 @@ FUNC fn_08015410
     ldr.w r0, =log_trig
     ldrb r0, [r0, #0x0]
     cmp r0, #1
-    bne .Lsn_to_in                          @ tr, not tr-Ch: the page In (IMP-52)
+    bne .Lsn_to_lrng                        @ tr, not tr-Ch: the page LrnG / LAuto (IMP-78)
     movs r0, #SET_ITEM_CH                   @ tr-Ch: the page Ch
     b .Lsn_port_set
 4:  cmp r0, #SET_ITEM_CH
-    beq .Lsn_to_in                          @ Ch: the page In (IMP-52)
+    beq .Lsn_to_lrng                        @ Ch: the page LrnG / LAuto (IMP-78)
     b .Lsn_not_lt
 .Lsn_after_lt:
     ldr.w r0, =minmax_state
@@ -315,8 +319,11 @@ FUNC fn_08015410
 .Lsn_to_set:
     movs r0, #SET_ITEM_SET
     b .Lsn_port_set
+.Lsn_to_lrng:
+    movs r0, #SET_ITEM_LRNG
+    b .Lsn_port_set
 .Lsn_to_in:
-    movs r0, #SET_ITEM_IN                   @ In: set_item = 9, no edit, then v2.05's entry action of item 9 below (its
+    movs r0, #SET_ITEM_IN                  @ In: set_item = 9, no edit, then v2.05's entry action of item 9 below (its
     ldr.w r1, =set_item                     @ edit buffer set_interval_edit = set_log_interval, 0x0801571A)
     strb r0, [r1, #0x0]
     movs r0, #0x0
@@ -1807,6 +1814,20 @@ FUNC fn_080165F4
     bl set_btpon_edit                       @ up, down or save of the setting
     b .L08016800
 .Lse_not_btpon:
+    cmp r0, #SET_ITEM_LRNG                  @ IMP-78: autorange while logging LrnG / LAuto (item 50)
+    bne .Lse_not_lrng
+    uxtb r4, r4
+    cmp r4, #0x0                            @ query?
+    bne .Lse_lrng_act
+    movs r0, #0x1
+    movs r5, r0                             @ query result: editable
+    b .L08016800
+.Lse_lrng_act:
+    movs r0, r4
+    uxtb r0, r0
+    bl set_lrng_edit                        @ up, down or save of the setting
+    b .L08016800
+.Lse_not_lrng:
     cmp r0, #SET_ITEM_CLP                   @ IMP-68: the current clamp page CLP (item 48)
     bne .Lse_not_clp
     uxtb r4, r4
@@ -2631,6 +2652,11 @@ FUNC fn_0801797C
     bl set_btpon_draw
     b .L08017F26
 .Lsd_not_btpon:
+    cmp r0, #SET_ITEM_LRNG                  @ IMP-78: autorange while logging LrnG / LAuto (item 50)
+    bne .Lsd_not_lrng
+    bl set_lrng_draw
+    b .L08017F26
+.Lsd_not_lrng:
     cmp r0, #SET_ITEM_CLP                   @ IMP-68: the current clamp page CLP (item 48)
     bne .Lsd_not_clp
     bl set_clp_draw

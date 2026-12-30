@@ -28,7 +28,52 @@
     .include "ram_v205.inc"
     .include "config.inc"
 
+    .section .bss_port.log, "aw", %nobits
+@ log_ar: 1 = the running log keeps autoranging (IMP-78: set by log_start with the page LAuto and AUTO shown, cleared by
+@ log_stop)
+    .global log_ar
+log_ar:     .space 1
+
     .section .text.log, "ax", %progbits
+
+@ -----------------------------------------------------------------------------
+@ log_ar_busy - is a range change under way in an autoranging log
+@ Replaces  : nothing in v2.05 (new, IMP-78)
+@ In        : -
+@ Out       : r0 = 1 when log_ar is 1 and a range or mode apply is pending (0x2000804A, 0x2000804B) or the main digits
+@             show no fresh value (ui_blank_req; outside mode 0 also settle count 0x20000238 or blank flag 0x2000805C),
+@             else 0
+@ Clobbers  : r0, r1, flags
+@ Context   : main only (log_compose_mode_range, sys_main step 10, log_trig_second)
+@ RAM       : reads log_ar, 0x2000804A, 0x2000804B, ui_blank_req, meter_mode 0x2000803C, 0x20000238, 0x2000805C
+@ -----------------------------------------------------------------------------
+FUNC log_ar_busy
+    ldr     r0, =log_ar
+    ldrb    r0, [r0]
+    cbz     r0, 2f                          @ not an autoranging log: r0 = 0
+    ldr     r0, =v_2000804A
+    ldrb    r0, [r0]                        @ mode apply pending
+    ldr     r1, =v_2000804B
+    ldrb    r1, [r1]                        @ range apply pending
+    orrs    r0, r0, r1
+    bne     1f
+    ldr     r0, =ui_blank_req
+    ldrb    r0, [r0]
+    cmp     r0, #0
+    bne     1f                              @ spaces, dashes or kept digits requested
+    ldr     r0, =meter_mode
+    ldrb    r0, [r0]
+    cbz     r0, 2f                          @ mode 0 (LowZ) is exempt from the v2.05 blank rule: r0 = 0
+    ldr     r0, =v_20000238
+    ldrb    r0, [r0]                        @ settle count
+    ldr     r1, =v_2000805C
+    ldrb    r1, [r1]                        @ blank flag
+    orrs    r0, r0, r1
+    beq     2f                              @ fresh value: r0 = 0
+1:  movs    r0, #1
+2:  bx      lr
+    .ltorg
+ENDFUNC log_ar_busy
 
 @ names of the v2.05 variables used in this file (addresses unchanged, DESIGN.md 5.1)
     .equ log_interval,            v_2000022C            @ 0x2000022C logging interval in seconds (u16; setup item 9, EEPROM 0x18); 0 = no timed records
@@ -169,11 +214,16 @@
 @             with function code 6 + 32 * 0x2000803E, or for the AC currents with 0x200080A5 set the burden voltage 0x20007E6C with
 @             function code 0x19.  VA modes 13, 14, 15 (AC) and 22, 23, 24 (DC): second = voltage, third = current.  All other
 @             modes have no second and third reading (function codes and values 0).
+@             IMP-78: while log_ar_busy returns 1 nothing is written and the previous record stays.
 @ -----------------------------------------------------------------------------
 FUNC log_compose_mode_range
     @ main function code = mode + 32 * range (the same packing is undone by log_slot_load_body)
     push    {r4, lr}                        @ 08010516 push {r4, lr}
-    ldr.w   r0, =meter_mode                 @ 08010518 r0 = &meter_mode
+    bl      log_ar_busy                     @ IMP-78: range change under way in an autoranging log?
+    cbz     r0, .Llog_compose_fresh
+    pop     {r4, pc}                        @ yes: the previous record stays, range and value belong together
+.Llog_compose_fresh:
+    ldr.w   r0, =meter_mode                @ 08010518 r0 = &meter_mode
     ldrb    r0, [r0]                        @ 0801051C r0 = u8 [meter_mode]
     ldr.w   r1, =meter_range                @ 0801051E r1 = &meter_range
     ldrb    r1, [r1]                        @ 08010522 r1 = u8 [meter_range]
@@ -709,11 +759,13 @@ ENDFUNC log_shown
 @             logging state (log_view_valid, log_count, log_total, log_blocks, log_pending (V1i-1, OF-79; v2.05 kept it),
 @             log_row_no, log_row_no_start, log_file_seq,
 @             log_new_file, log_write_request, log_limit_hit, log_closing, log_header_due, log_tick_count, log_second_flag,
-@             log_take_request, setup_item, range_manual, range_manual_saved, rel_active, minmax_state, hold_active)
+@             log_take_request, setup_item, range_manual, range_manual_saved, rel_active, minmax_state, hold_active, log_ar);
+@             reads set_lrng_saved (IMP-78)
 @ Spec      : v2.05 listing 0x080109EA..0x08010AF7; analysis/keys_setup.md (MEM long press)
 @ Note      : with the low-battery flag set the start is refused: error code 20 (SdE20) and a display refresh.
 @             Otherwise the meter is put in a fixed state: setup page 100, the range is frozen (range_manual saved in
-@             range_manual_saved and set to 1, unless auto-hold stage 2 is on), REL, MIN/MAX and HOLD are cleared, and every
+@             range_manual_saved and set to 1, unless auto-hold stage 2 is on; IMP-78: not with the page LAuto while AUTO
+@             is shown, log_ar = 1 then), REL, MIN/MAX and HOLD are cleared, and every
 @             counter of the log is reset.  log_new_file = 1 makes the first session create a new file; because it is set
 @             log_write_request is set as well, so the header is written at once.  The tick counter starts at interval - 1 so that
 @             the first record is taken one second later.
@@ -737,18 +789,36 @@ FUNC log_start
     movs    r0, #0x64                       @ 08010A08 r0 = 0x64
     ldr.w   r1, =setup_item                 @ 08010A0A r1 = &setup_item
     strb    r0, [r1]                        @ 08010A0E u8 [setup_item] = r0
-    @ unless auto-hold stage 2 is on: range_manual_saved = range_manual, range_manual = 1 (range frozen while logging)
+    @ unless auto-hold stage 2 is on: range_manual_saved = range_manual, range_manual = 1 (range frozen while logging);
+    @ IMP-78: with the page LAuto and AUTO shown (range_manual 0) the range stays free: range_manual_saved = 0,
+    @ range_manual stays 0, log_ar = 1
+    movs    r0, #0
+    ldr     r1, =log_ar
+    strb    r0, [r1]                        @ IMP-78: log_ar = 0 unless the LAuto path below sets it
     ldr.w   r0, =hold_stage2                @ 08010A10 r0 = &hold_stage2
     ldrb    r0, [r0]                        @ 08010A14 r0 = u8 [hold_stage2]
     cmp     r0, #0                          @ 08010A16 compare r0 with 0
     bne     .Llog_start_0A34                @ 08010A18 if (r0 != 0) goto 0x8010A34
     ldr.w   r0, =range_manual               @ 08010A1A r0 = &range_manual
     ldrb    r0, [r0]                        @ 08010A1E r0 = u8 [range_manual]
+    cbnz    r0, .Llog_start_freeze          @ IMP-78: REL, MIN/MAX, HOLD or RANGE hold the range: frozen as v2.05
+    ldr     r1, =set_lrng_saved
+    ldrb    r1, [r1]
+    cmp     r1, #1
+    bne     .Llog_start_freeze              @ page LrnG: frozen as v2.05
+    ldr.w   r1, =range_manual_saved         @ IMP-78: LAuto: r0 = 0, so log_stop restores autorange
+    strb    r0, [r1]
+    movs    r0, #1
+    ldr     r1, =log_ar
+    strb    r0, [r1]                        @ log_ar = 1: this log autoranges
+    b       .Llog_start_auto
+.Llog_start_freeze:
     ldr.w   r1, =range_manual_saved         @ 08010A20 r1 = &range_manual_saved
     strb    r0, [r1]                        @ 08010A24 u8 [range_manual_saved] = r0
     movs    r0, #1                          @ 08010A26 r0 = 1
     ldr.w   r1, =range_manual               @ 08010A28 r1 = &range_manual
     strb    r0, [r1]                        @ 08010A2C u8 [range_manual] = r0
+.Llog_start_auto:
     movs    r0, #1                          @ 08010A2E r0 = 1
     bl      fn_08019D68                     @ 08010A30 call fn_08019D68
     @ REL, MIN/MAX and HOLD off
@@ -894,6 +964,9 @@ FUNC log_stop
 .Llog_stop_0B42:                        @ v2.05 0x08010B42, reached from 0x08010B3C
     bl      log_set_view_window             @ 08010B42 call log_set_view_window
     @ undo the range freeze
+    movs    r0, #0
+    ldr     r1, =log_ar
+    strb    r0, [r1]                        @ IMP-78: no autoranging log any more
     ldr.w   r0, =hold_stage2                @ 08010B46 r0 = &hold_stage2
     ldrb    r0, [r0]                        @ 08010B4A r0 = u8 [hold_stage2]
     cmp     r0, #0                          @ 08010B4C compare r0 with 0

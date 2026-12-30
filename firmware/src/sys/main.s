@@ -261,6 +261,8 @@ FUNC sys_main
     ldr r0, =log_write_state
     ldrb r0, [r0]
     cbnz r0, .Lmain_step11                  @ a write is in progress: skip the record
+    bl log_ar_busy                          @ IMP-78: a range change is under way in an autoranging log?
+    cbnz r0, .Lmain_step11                  @ yes: no record now, the request flags stay set
     bl fn_08010B64
 .Lmain_step11:
     bl bft_poll                             @ IMP-28: Bluetooth file transfer while the SETUP page Ld is shown

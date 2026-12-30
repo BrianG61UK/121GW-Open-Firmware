@@ -1261,6 +1261,29 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
   anonymised log file for a GitHub issue; the apps also count the chip's seconds against their own clock.
 - Emulator: `emu/nju6350.py` test controls (rate, halted, a skipped second), `test_clock_test.py` T1..T10.
 
+### 2.56 Autorange while logging, optional, SETUP page LrnG / LAuto (IMP-78, F-1.56, production image; GitHub issue 53)
+- Request (GitHub issue 53: a frequency log started on the 100 Hz range shows OFL at 170 Hz; the reporter asked for an
+  option to log with autorange; owner 2026-12-30: "can't we show it when autorange changes that would keep it
+  accurate", then "make that autorange optional so we need a settings change").
+- Page item 50 (`set/lrng.s`), measurement walk tr -> Ch (with tr-Ch) -> `LrnG` / `LAuto` -> In; sub display only, long
+  SETUP edits, REL / PEAK switch, long SETUP saves EEPROM 0x2D9 (1 = LAuto; any other value LrnG, left as found);
+  Bluetooth GET / PUT of 0x2D9 (`ble/bftset.s`).
+- `LrnG` (default): `log_start` freezes the range as v2.05 does.  `LAuto`: when the range is automatic at the start
+  (`range_manual` 0; RANGE, REL, HOLD, MIN/MAX and the limit test fix it), `log_start` leaves it automatic and sets
+  `log_ar`; `log_stop` clears it.  RANGE stays refused while logging.
+- Every record already stores mode + 32 * range per reading (`log_compose_mode_range`), and the CSV rows format each
+  value with its own range.  While a range change is under way in such a log (`log_ar_busy`: an apply pending, or the
+  display shows no fresh value: the blank request, the settle count or the blank flag of v2.05's rule) no record is
+  composed or taken and tr-Ch does not test, so a record never pairs a new range with an old reading.
+- MEM view (`ui/memview.s` `fn_080170AC`, every log): each record is drawn with its own mode and range (decimal point,
+  units, annunciators through `fn_0801772E`).
+- MAX / MIN rows (`log/files.s`, every log): compared by value with `log/scale.s` `log_scaled` = counts * 10^(4 - dp
+  + p), p the unit step of `log_write_unit` (kHz, kohm, Mohm, uF, VA); an overload saturates to the largest or smallest
+  64-bit number.
+- tr-Ch (`log/trigger.s`): in a LAuto log a record whose range differs from the last record's is written.
+- Apps (companion 1.3.16, iPhone 1.3.9, Android 1.2.10): the setting "Range while logging" in the settings list.
+- Emulator: `test_log_autorange.py` T1..T6.
+
 | Offset | Feature | Meaning | Default (0x00) | Word shared with | Status |
 |---|---|---|---|---|---|
 | 0x00F | 2.8 thermocouple | 0 K, 1 J, 2 T, 3 N, 4 R, 5 S | K | 0x00C..0x00E rotary memory | approved, implemented |
@@ -1280,6 +1303,7 @@ changed, ARS 7: "r5/r6 are row-bound ... those rows may not change").
 | 0x02D..0x02E | 2.38 continuity | user threshold 1..500 ohm, u16 big endian | 30 ohm | 0x02C chirp, 0x02F | approved 2026-11-09, implemented |
 | 0x02F | 2.38 continuity | user hysteresis 1..250 tenths of an ohm | 5.0 ohm | 0x02C chirp, 0x02D..0x02E | approved 2026-11-09, implemented |
 | 0x2D8 | 2.54 Bluetooth at power-on | 1 on; 0, 0xFF and any other value off (left as found) | off | none (word 0x2D8..0x2DB, no other used byte) | approved 2026-12-24, implemented |
+| 0x2D9 | 2.56 range while logging | 1 LAuto; 0, 0xFF and any other value LrnG (left as found) | LrnG | 0x2D8 Bluetooth at power-on | owner 2026-12-30 (the recommended byte), implemented |
 
 With 0x023 every byte of the three free words is used. Every offset above is in the never-accessed list of EMAP 4. The alternative locations 0x4B0..0x4CF (32
 bytes, never accessed by any code, outside `cal.bin`) would keep the settings out of a restored backup, but EMAP 9.1 item 2
@@ -1315,6 +1339,7 @@ forbids writing them, so they are not proposed. Items that need no byte: 2.7, th
 | 47 | `bAt` battery type (after the battery page 1, meter walk) | always; sub display `bAtAL` / `bAtnH` (IMP-67) | yes (implemented) |
 | 48 | `CLP` current clamp setting (after `dSP`) | DCV, ACV, DCmV and ACmV only; name on the main display, `oFF` / `1` / `10` / `100` / `1000` on the sub display (IMP-68, F-1.35) | yes (implemented) |
 | 49 | `btOFF` / `btOn` Bluetooth at power-on (after `bt`, meter walk) | always; sub display (IMP-76, F-1.54, GitHub issue 51) | yes (implemented) |
+| 50 | `LrnG` / `LAuto` range while logging (after `tr` / `Ch`, measurement walk) | always; sub display (IMP-78, F-1.56, GitHub issue 53) | yes (implemented) |
 | 32 | `n` count | MIN/MAX on | no |
 | 33 | `Sd` | MIN/MAX on | no |
 | 34, 35 | `tHI`, `tLo` | MIN/MAX on | no |
@@ -1323,7 +1348,7 @@ Items 32..35 are the MIN/MAX pages. v2.05 uses 0..12 and 100; the page dispatche
 (`fn_0801797C` end), so each new page needs its own branch before that fallback, as `.Lsd_port` does for items 20 to 25. Since
 IMP-52 (2.26) SETUP short steps two walks (`fn_08015410`).  Measurement: 0 -> 10..12 (the modes that have them) -> 22 -> 23
 (TEMP only) -> 24 -> 26 (BEEP only; then 45 -> 46 with a user code) / 37 (DCmA only) / 38 (OHM only) / 41 (CAP only) / 42 (DIODE only) / 48 (DCV, ACV, DCmV, ACmV only) -> 27 -> 28 -> 29 ->
-36 (test on) -> 30 -> 31 (tr-Ch) -> 9 -> 32 -> 33 -> 34 -> 35 (MIN/MAX on) -> 43 -> 0.  Meter (long SETUP on 43): 1 -> 47 -> 2 -> ... ->
+36 (test on) -> 30 -> 31 (tr-Ch) -> 50 -> 9 -> 32 -> 33 -> 34 -> 35 (MIN/MAX on) -> 43 -> 0.  Meter (long SETUP on 43): 1 -> 47 -> 2 -> ... ->
 8 -> 20 -> 21 -> 49 -> 39 -> 40 (two-part bootloader only) -> 25 -> 44 -> 0.  Each new page joins one of the two chains.
 
 ## 5. Order of work and checks

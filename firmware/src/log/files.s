@@ -1922,6 +1922,9 @@ ENDFUNC log_track_extremes
 @ Spec      : v2.05 listing 0x0801DA40..0x0801DAB1
 @ Note      : an overflow row (flags bit 7) is never a candidate.  A negative value is stored complemented (flags bit 6), so both
 @             values are turned back into signed numbers (complement when bit 6 is set) before the signed comparison.
+@             IMP-78: the comparison is between log_scaled (log/scale.s) of the two readings, each with its own function code
+@             and flags, so rows of different ranges compare by their value; a stored overload saturates.  r2, r3 and r12 are
+@             kept around it.
 @ -----------------------------------------------------------------------------
 FUNC log_track_max_main
     push    {r3, r4, r5, r6, r7, lr}        @ 0801DA40 push {r3, r4, r5, r6, r7, lr}
@@ -1976,8 +1979,25 @@ FUNC log_track_max_main
     movs    r4, r0                          @ 0801DAA6 r4 = r0
     @ stored < loaded: the loaded record becomes the maximum
 .Llog_track_max_main_DAA8:              @ v2.05 0x0801DAA8, reached from 0x0801DA9E
-    cmp     r5, r4                          @ 0801DAA8 compare r5 with r4
-    bge     .Llog_track_max_main_DAB0       @ 0801DAAA if (r5 >= r4) goto 0x801DAB0
+    push    {r2, r3, r12, lr}               @ IMP-78: compare scaled values, not digit counts
+    ldr.w   r0, =log_max_flags
+    ldrb    r1, [r0]
+    ldr.w   r0, =log_max_func
+    ldrb    r2, [r0]
+    movs    r0, r5
+    bl      log_scaled                      @ r1:r0 = stored maximum
+    movs    r6, r0
+    movs    r7, r1
+    ldr.w   r0, =log_view_flags1
+    ldrb    r1, [r0]
+    ldr.w   r0, =log_view_func1
+    ldrb    r2, [r0]
+    movs    r0, r4
+    bl      log_scaled                      @ r1:r0 = loaded record
+    subs    r2, r6, r0                      @ 0801DAA8 stored - loaded, signed 64-bit
+    sbcs    r3, r7, r1
+    pop     {r2, r3, r12, lr}               @ flags stay
+    bge     .Llog_track_max_main_DAB0       @ 0801DAAA if (stored >= loaded) goto 0x801DAB0
     bl      log_take_max_main               @ 0801DAAC call log_take_max_main
 .Llog_track_max_main_DAB0:              @ v2.05 0x0801DAB0, reached from 0x0801DA64, 0x0801DA6A, 0x0801DAAA
     pop     {r0, r4, r5, r6, r7, pc}        @ 0801DAB0 pop {r0, r4, r5, r6, r7, pc}
@@ -2051,8 +2071,25 @@ FUNC log_track_min_main
     movs    r4, r0                          @ 0801DB1A r4 = r0
     @ loaded < stored: the loaded record becomes the minimum
 .Llog_track_min_main_DB1C:              @ v2.05 0x0801DB1C, reached from 0x0801DB12
-    cmp     r4, r5                          @ 0801DB1C compare r4 with r5
-    bge     .Llog_track_min_main_DB24       @ 0801DB1E if (r4 >= r5) goto 0x801DB24
+    push    {r2, r3, r12, lr}               @ IMP-78: compare scaled values, not digit counts
+    ldr.w   r0, =log_min_flags
+    ldrb    r1, [r0]
+    ldr.w   r0, =log_min_func
+    ldrb    r2, [r0]
+    movs    r0, r5
+    bl      log_scaled                      @ r1:r0 = stored minimum
+    movs    r6, r0
+    movs    r7, r1
+    ldr.w   r0, =log_view_flags1
+    ldrb    r1, [r0]
+    ldr.w   r0, =log_view_func1
+    ldrb    r2, [r0]
+    movs    r0, r4
+    bl      log_scaled                      @ r1:r0 = loaded record
+    subs    r2, r0, r6                      @ 0801DB1C loaded - stored, signed 64-bit
+    sbcs    r3, r1, r7
+    pop     {r2, r3, r12, lr}               @ flags stay
+    bge     .Llog_track_min_main_DB24       @ 0801DB1E if (loaded >= stored) goto 0x801DB24
     bl      log_take_min_main               @ 0801DB20 call log_take_min_main
 .Llog_track_min_main_DB24:              @ v2.05 0x0801DB24, reached from 0x0801DAD6, 0x0801DADE, 0x0801DB1E
     pop     {r0, r4, r5, r6, r7, pc}        @ 0801DB24 pop {r0, r4, r5, r6, r7, pc}

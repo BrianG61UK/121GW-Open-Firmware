@@ -89,6 +89,7 @@ Bluetooth, the 121GW Companion, lives on the branch [`companion`](../../tree/com
 | Longer wait on the 100 nF range (experimental) | CAP, auto range | waits 2.5 s (v2.05: 2.0 s, 1.5 s with the PF8 strap) for a result on the 100 nF range before moving to the 1 µF range, so a slow capacitor of about 100 nF keeps the 100 nF range's resolution; how long such a capacitor takes is not measured |
 | Extended link diagnosis | the 121GW Companion, SETTINGS (off by default) | the meter counts errors on its Bluetooth module's serial line (RAM only, nothing stored); the Companion's report shows the counts |
 | Logging trigger | SETUP pages `tr`, `Ch` | SD records every interval, on a change, or on a limit verdict change |
+| Range while logging | SETUP page `LrnG` / `LAuto` | the log keeps its start range (default), or autoranging goes on while logging; every record, the MEM view and MAX / MIN keep each reading's own range (F-1.56, GitHub issue 53) |
 | MIN/MAX times | MIN/MAX, pages `tHI`, `tLo`; SD file | when the maximum and the minimum happened, on the meter and in the closing rows of the log file |
 
 How to set and use each one: [`firmware/USER_GUIDE.md`](firmware/USER_GUIDE.md). The like-v2.05 build (branch

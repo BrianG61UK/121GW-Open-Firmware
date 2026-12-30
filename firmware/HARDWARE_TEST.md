@@ -290,6 +290,14 @@ These checks confirm on hardware what the emulator cannot.
     differs from the first dump (01).  Back to `btOFF` the same way; off and on: no BT symbol.  Dump again: equal to
     the first dump.
 
+55. Autorange while logging (F-1.56, IMP-78, GitHub issue 53): dump the EEPROM first.  Measurement walk: `tr` ->
+    `LrnG` -> `In`.  With `LrnG`, DCV, AUTO shown, a card in: start logging (hold MEM) at about 1 V, raise the input
+    to about 20 V: `OFL` until logging stops (as before).  On `LrnG` hold SETUP, REL (`LAuto`), hold SETUP; dump:
+    only byte 0x2D9 differs (01).  Log again 1 V -> 20 V -> 1 V: AUTO stays, the range follows; stop; the CSV rows
+    show each value with its own unit and decimal point, MAX is the 20 V row, MIN the 1 V row; MEM: stepping with
+    REL shows every record with its own decimal point.  Start a log with RANGE pressed (AUTO off): the range stays.
+    Back to `LrnG`; dump again: equal to the first dump.
+
 ## After the tests
 - Dump the EEPROM once more; only the bytes of the actions you performed may differ (settings, calibration you ran).
 - To return to v2.05: flash the original image; settings and calibration stay readable (same EEPROM layout).

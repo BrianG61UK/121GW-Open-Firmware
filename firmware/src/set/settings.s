@@ -715,6 +715,11 @@ FUNC fn_0800D190
     bl set_btpon_load
     b .L0800D280
 .Lto_not_btpon:
+    cmp r0, #50                             @ IMP-78: the same for autorange while logging (item 50; byte 0x2D9)
+    bne .Lto_not_lrng
+    bl set_lrng_load
+    b .L0800D280
+.Lto_not_lrng:
     cmp r0, #48                             @ IMP-68: the same for the page CLP (item 48; byte 0x020, bits 7..5, as rEL)
     bne .Lto_not_clp
     bl set_relp_load

@@ -70,6 +70,7 @@ SPEC = [
     (0x02C, 'DIODE contact chirp', 'set_chirp_on', 0, 0, 1, [1, 0], 42, 11, 0),
     (0x02F, 'continuity hysteresis', 'set_uh_tenth', 0, 1, 250, [60, 250, 1, 50], 46, 10, 50),   # page HY (IMP-64)
     (0x2D8, 'Bluetooth at power-on', 'set_btpon_on', 0, 0, 1, [1, 0], 49, None, 0),   # page btOn / btOFF (IMP-76)
+    (0x2D9, 'range while logging', 'set_lrng_on', 0, 0, 1, [1, 0], 50, None, 0),   # page LrnG / LAuto (IMP-78)
 ]
 # EEPROM bytes a page's save writes: the page APO (item 2) saves its on / off byte 0x016 and its time 0x02B together
 SAVES = {s[0]: {s[0]} for s in SPEC}

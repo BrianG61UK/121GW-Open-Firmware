@@ -154,11 +154,19 @@ or not.
 
 ## Logging trigger
 
-Logging to the SD card is started and stopped as before (hold **MEM**). Logging keeps the range the meter is on when
-it starts, in every function, as the original firmware does: auto-ranging is off until logging stops and a reading above
-that range shows `OFL`. The MEM view shows every reading with the decimal point and unit of that range, and the maximum
-and minimum at the end of the file compare readings of one range. Choose a range with **RANGE** before starting that
-covers the highest reading expected.
+Logging to the SD card is started and stopped as before (hold **MEM**). The SETUP page `LrnG` / `LAuto` (F-1.56 or
+newer, after `tr` and `Ch`, before `In`) chooses what the range does while logging:
+
+- `LrnG` (the default): logging keeps the range the meter is on when it starts, in every function, as the original
+  firmware does: auto-ranging is off until logging stops and a reading above that range shows `OFL`. Choose a range
+  with **RANGE** before starting that covers the highest reading expected.
+- `LAuto`: when **AUTO** is shown at the start, auto-ranging goes on while logging. Every record keeps its own range:
+  the CSV rows, the MEM view (decimal point and unit of each record) and the maximum and minimum at the end of the file
+  (compared by value, not by digits) are right across range changes. With the page `tr` on `tr-Ch` a range change
+  writes a record. A log started with a fixed range (**RANGE**, REL, HOLD or MIN/MAX on) keeps that range as with
+  `LrnG`.
+
+Long **SETUP** on the page starts the edit, **REL** or **PEAK** switches, long **SETUP** saves (EEPROM 0x2D9).
 
 The page `tr` chooses when a record is written:
 

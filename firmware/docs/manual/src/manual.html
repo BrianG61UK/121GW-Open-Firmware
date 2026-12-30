@@ -38,7 +38,7 @@ get. Click a page number to jump there.</p>
 <tr><td>Backlight timer</td><td>The light switches off by itself to save the batteries</td><td><a class="pg" href="#f-bl"></a></td></tr>
 <tr><td>Faster Bluetooth</td><td>Up to 20 readings per second to your phone or computer</td><td><a class="pg" href="#f-bt"></a></td></tr>
 <tr><td>12-hour clock</td><td>Time shown as 1–12</td><td><a class="pg" href="#f-cl"></a></td></tr>
-<tr><td>Smart logging</td><td>Log only on a change or a pass/fail change</td><td><a class="pg" href="#f-trig"></a></td></tr>
+<tr><td>Smart logging</td><td>Log only on a change or a pass/fail change; autoranging while logging if you choose</td><td><a class="pg" href="#f-trig"></a></td></tr>
 <tr><td>Battery check</td><td>Battery voltage at power-on, adjustable reading, NiMH cells, low-battery beep</td><td><a class="pg" href="#f-bat"></a></td></tr>
 <tr><td>Quiet mode that is really quiet</td><td>Buzzer off silences key and info beeps</td><td><a class="pg" href="#f-quiet"></a></td></tr>
 <tr><td>Faster measuring</td><td>Quicker display updates</td><td><a class="pg" href="#f-fast"></a></td></tr>
@@ -456,6 +456,9 @@ moves.</li>
 </ul>
 <p>With interval 0 the meter logs only on the trigger. With a longer interval it also logs at every interval
 (with <span class="lcd">tr-Lt</span> only while the result is not PASS).</p>
+<p>The next page, <span class="lcd">LrnG</span> / <span class="lcd">LAuto</span>, chooses whether the range stays fixed
+while logging (<span class="lcd">LrnG</span>, as before) or auto-ranging goes on (<span class="lcd">LAuto</span>)
+<a class="pg" href="#logging"></a>.</p>
 </div><div class="pics">
 <figure><img src="../img/trig_tr_edit_ch.png" alt=""><figcaption>Trigger on change.</figcaption></figure>
 <figure><img src="../img/trig_ch_page.png" alt=""><figcaption>Change amount.</figcaption></figure>
@@ -653,12 +656,19 @@ menu is locked while logging and while you look at stored readings.</p>
 </ol>
 <p>During logging most keys are locked so nothing changes by accident; backlight and Bluetooth still work. With low
 batteries logging won't start or stops (<span class="lcd">LoBAt</span>).</p>
-<p>Logging keeps the range the meter is on when it starts, in every function, as the original firmware does: auto-ranging
-is off until logging stops. A reading above that range shows <span class="lcd">OFL</span>. This keeps the log
-consistent: the MEM view shows every reading with the decimal point and unit of that range, and the maximum and minimum
-at the end of the file compare readings of one range.</p>
-<div class="tip"><b>Tip</b>Before you start, press <kbd>RANGE</kbd> to choose a range that covers the highest reading you
-expect (for 170 Hz the range up to 1 kHz).</div>
+<p>The SETUP page <span class="lcd">LrnG</span> / <span class="lcd">LAuto</span> (after <span class="lcd">tr</span>,
+before <span class="lcd">In</span>) chooses what the range does while logging:</p>
+<ul>
+<li><span class="lcd">LrnG</span> (the default): logging keeps the range the meter is on when it starts, in every
+function, as the original firmware does. A reading above that range shows <span class="lcd">OFL</span>.</li>
+<li><span class="lcd">LAuto</span>: when <span class="lcd">AUTO</span> is shown at the start, auto-ranging goes on while
+logging. Every record keeps its own range: the file, the MEM view and the maximum and minimum at the end of the file
+stay right across range changes. With <span class="lcd">tr-Ch</span> a range change writes a record.</li>
+</ul>
+<p>Hold <kbd>SETUP</kbd> on the page to change it, <kbd>REL</kbd> switches, hold <kbd>SETUP</kbd> again to save.</p>
+<div class="tip"><b>Tip</b>With <span class="lcd">LrnG</span>, press <kbd>RANGE</kbd> before you start to choose a range
+that covers the highest reading you expect (for 170 Hz the range up to 1 kHz). A log started with a fixed range (RANGE,
+REL, HOLD or MIN/MAX on) keeps that range with <span class="lcd">LAuto</span> too.</div>
 <div class="tip"><b>Tip</b>Stop logging before you switch off or take the card out, so the last readings are saved.</div>
 </div><div class="pics"><figure><img src="../img/func_logging.png" alt=""><figcaption>Logging.</figcaption></figure></div></div>
 <h3>The files</h3>

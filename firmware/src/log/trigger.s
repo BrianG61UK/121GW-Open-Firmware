@@ -12,6 +12,8 @@
 @ through the v2.05 flag, so the record content, the ring and the file format are v2.05's.  "The reading" is the displayed
 @ value that the record stores (log_shown: 0x20007D64, OF-35; in the VA modes the power 0x20007D68, issue 46); an overload counts as +1 000 000 or -1 000 000 by its sign, so entering
 @ and leaving an overload are changes.  The value of the last record is taken in log_take_record.
+@ IMP-78 (autoranging log, log_ar = 1): with tr-Ch a range other than the last record's is a change too, and no test runs
+@ while log_ar_busy returns 1.
 @
 @ Context: main only, except log_trig_fast_ok (TIM2 interrupt; reads one byte).
 @ =============================================================================
@@ -27,6 +29,7 @@
     .equ LOG_OL_LEVEL,        1000000       @ value given to an overload for the change test
     .equ log_req,             v_20007FE2    @ record request (v2.05)
     .equ log_on,              v_20007FE1    @ logging active (v2.05)
+    .equ log_func1,           v_20007FEE    @ current record: main function code, mode + 32 * range (log/log.s)
 
     .section .bss_port.log, "aw", %nobits
     .balign 4
@@ -36,6 +39,7 @@ log_last:       .space 4                    @ level of the last record
 log_trig:       .space 1                    @ 0 tr-In, 1 tr-Ch, 2 tr-Lt (owner SET, set_relp_load / set_tr_edit)
 log_ch_thr:     .space 1                    @ change threshold 1..255 counts (owner SET)
 log_last_valid: .space 1                    @ 1 = log_last holds the level of a record of this session
+log_last_rng:   .space 1                    @ IMP-78: range of that record (bits 7..5 of its main function code)
 
     .section .text.log.trigger, "ax", %progbits
 
@@ -72,11 +76,16 @@ FUNC log_trig_reset
 ENDFUNC log_trig_reset
 
 @ -----------------------------------------------------------------------------
-@ log_trig_taken - a record is being taken: remember its level (log_take_record)
+@ log_trig_taken - a record is being taken: remember its level and range (log_take_record)
 @ Clobbers : r0, r1, flags
 @ -----------------------------------------------------------------------------
 FUNC log_trig_taken
     push {r4, lr}
+    ldr r0, =log_func1
+    ldrb r0, [r0]
+    lsrs r0, r0, #5                         @ IMP-78: range of the record being taken
+    ldr r1, =log_last_rng
+    strb r0, [r1]
     bl log_level
     ldr r1, =log_last
     str r0, [r1]
@@ -120,10 +129,23 @@ FUNC log_trig_second
     ldrb r0, [r0]
     cmp r0, #1
     bne 2f                                  @ not tr-Ch
+    bl log_ar_busy                          @ IMP-78: range change under way in an autoranging log?
+    cmp r0, #0
+    bne 2f                                  @ yes: no test until the new range has a value
     ldr r0, =log_last_valid
     ldrb r0, [r0]
     cbz r0, 1f                              @ no record in this session yet: take the first one now
-    bl log_level
+    ldr r0, =log_ar
+    ldrb r0, [r0]
+    cbz r0, 3f                              @ the log keeps its range: the count test only
+    ldr r0, =log_func1
+    ldrb r0, [r0]
+    lsrs r0, r0, #5                         @ range of the composed record
+    ldr r1, =log_last_rng
+    ldrb r1, [r1]
+    cmp r0, r1
+    bne 1f                                  @ IMP-78: another range than the last record's: a record
+3:  bl log_level
     ldr r1, =log_last
     ldr r1, [r1]
     subs r0, r0, r1

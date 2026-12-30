@@ -25,7 +25,8 @@
 @ Out      : -
 @ Context  : main only; called by the key handler (handle_pg8_15_short_press)
 @ RAM      : reads 0x20007D1C (recalled value, 0x7FFFFFFF = overload), 0x20007FEB, 0x20007FED; writes the display through
-@            lcd_show_value_pos0_4; calls fn_08010C8C and fn_08010F02 (LOG)
+@            lcd_show_value_pos0_4; calls fn_08010C8C and fn_08010F02 (LOG); IMP-78: copies 0x2000801E / 0x2000801F (mode
+@            and range of the loaded record) to 0x20007FEB / 0x20007FEC and calls fn_0801772E before the value is drawn
 @ Spec     : analysis/lcd_map.md 4 (recalled copies 0x20007FE5..0x20007FED)
 @ Clobbers : r0, r1, r2, r3 (v2.05 regeffects.txt)
 @ -----------------------------------------------------------------------------
@@ -46,6 +47,16 @@ FUNC fn_080170AC
     subs r0, r6, #1                          @ 080170C6
     uxth r0, r0                              @ 080170C8
     bl fn_08010F02                           @ 080170CA
+    @ IMP-78: the record's own mode and range (an autoranging log changes range): decimal point, annunciators, units
+    ldr r0, =v_2000801E                      @ mode of the loaded record (LOG log_view_mode1)
+    ldrb r0, [r0, #0]
+    ldr r1, =v_20007FEB                      @ recalled mode
+    strb r0, [r1, #0]
+    ldr r0, =v_2000801F                      @ range of the loaded record (LOG log_view_range1)
+    ldrb r0, [r0, #0]
+    ldr r1, =v_20007FEC                      @ recalled range
+    strb r0, [r1, #0]
+    bl fn_0801772E                           @ writes 0x20007FED, redraws and commits (r4-r6 are kept)
     @ r5 = recalled value; 0x7FFFFFFF means overload: draw " OFL " (fn_080199B4(0)), otherwise draw the value with the recalled decimal point (0x20007FED) and mode (0x20007FEB)
     ldr r0, =v_20007D1C                      @ 080170CE &recalled record value
     ldr r0, [r0, #0]                         @ 080170D2
