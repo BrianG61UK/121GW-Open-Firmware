@@ -674,6 +674,24 @@ class Prefs(AppCase):
             json.dump({'theme': 'purple'}, f)
         self.assertEqual(app_mod.Companion(os.path.join(self.tmp, 'docs')).prefs()['theme'], 'system')
 
+    def test_digits_values(self):
+        # GitHub issue 55: the reading's style, LCD unless chosen otherwise; reset brings LCD back
+        self.assertEqual(app_mod.DIGITS, ('lcd', 'plain', 'plain0'))
+        self.assertEqual(self.app.state()['prefs']['digits'], 'lcd')
+        for v in app_mod.DIGITS:
+            self.assertEqual(self.set('digits', v)['prefs']['digits'], v)
+            self.assertEqual(app_mod.Companion(os.path.join(self.tmp, 'docs')).prefs()['digits'], v)
+        with self.assertRaises(ValueError):
+            self.set('digits', 'xyz')
+        self.assertEqual(self.app.prefs()['digits'], 'plain0')        # the refused value is not stored
+        self.assertEqual(self.app.command({'prefs_reset': True})['prefs']['digits'], 'lcd')
+
+    def test_digits_from_a_hand_edited_file_is_the_default(self):
+        os.makedirs(os.path.dirname(app_mod.config_path()), exist_ok=True)
+        with open(app_mod.config_path(), 'w') as f:
+            json.dump({'digits': 'xyz'}, f)
+        self.assertEqual(app_mod.Companion(os.path.join(self.tmp, 'docs')).prefs()['digits'], 'lcd')
+
     def test_recordings_folder(self):
         with self.assertRaises(ValueError):                   # --folder given: the setting cannot override it
             self.set('recordings_folder', os.path.join(self.tmp, 'x'))

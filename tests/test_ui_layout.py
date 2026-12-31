@@ -255,6 +255,51 @@ class PageLayout(unittest.TestCase):
         self.assertEqual(errors, [])
         page.close()
 
+    def test_reading_styles(self):
+        # GitHub issue 55: the reading as seven-segment LCD (default), in a font, or in a font with a slashed zero
+        self.items = []
+        st = self.app.state()
+        st['link'] = dict(st['link'], state='connected')
+        box = {}
+
+        def put(text, digits):
+            st['prefs'] = dict(st['prefs'], digits=digits)
+            st['session'] = dict(st['session'], last={'t': st['now'], 'text': text, 'value': 1.0, 'overload': False,
+                                                      'mode_name': 'DC V', 'unit': 'V', 'sub_label': '', 'sub_text': '',
+                                                      'sub_unit': '', 'symbols': [], 'bar': {'shown': False, 'lit': 0}})
+            box['body'] = json.dumps(st, default=str)
+
+        put('1.234', 'lcd')
+        page = self.browser.new_page(viewport={'width': 1180, 'height': 732})
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.route(re.compile(r'/state(\?|$)'), lambda r: r.fulfill(status=200, content_type='application/json', body=box['body']))
+        page.goto(self.base + '/')
+        page.wait_for_selector('#v-live.on')
+
+        def look(text, digits):
+            put(text, digits)
+            page.wait_for_timeout(800)
+            return page.evaluate("""() => { const s = document.getElementById('digits'), n = q => s.querySelectorAll(q).length;
+                return {html: s.innerHTML, polygons: n('polygon'), lit: n('polygon.on'), off: n('.off'), zeros: n('[data-zero]'),
+                        chars: [...s.querySelectorAll('text')].map(t => t.textContent).join('')}; }""")
+
+        lcd = look('1.234', 'lcd')
+        self.assertEqual((lcd['polygons'], lcd['lit'], lcd['chars'], lcd['zeros']), (35, 16, '', 0))   # 5 cells of 7
+        plain = look('1.234', 'plain')                       # the same reading, another style: drawn again
+        self.assertNotEqual(plain['html'], lcd['html'])
+        self.assertEqual((plain['polygons'], plain['off'], plain['chars']), (0, 0, '1234'))
+        self.assertEqual(look('1.234', 'lcd')['html'], lcd['html'])
+        for text, zeros in (('1.0 OFL', 1), ('OPEN', 0), ('-0.000', 4)):
+            with self.subTest(text=text):
+                got = look(text, 'plain')
+                self.assertEqual((got['off'], got['zeros']), (0, 0))
+                got = look(text, 'plain0')
+                self.assertEqual((got['off'], got['zeros']), (0, zeros))
+                self.assertNotIn('0', got['chars'])
+        self.assertEqual(errors, [])
+        page.close()
+
     def test_other_views_cut_no_text(self):
         self.items = []
         for size in SIZES:

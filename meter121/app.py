@@ -124,11 +124,13 @@ PREF_DEFAULTS = {'recordings_folder': None,      # None: <Documents>/121GW
                  'log_interval': None,           # the interval (s) and the change threshold (counts) the user typed; None: the
                  'log_change': None,             # meter's from the last settings read ('log_from_meter'), else 1 s and 10
                  'theme': 'system',              # the page's colours: 'dark', 'light', or 'system' (follows the system's light/dark choice; default, owner 2026-11-07)
+                 'digits': 'lcd',                # the reading's style: 'lcd' seven-segment (default), 'plain' font in fixed cells, 'plain0' as plain with a slashed zero (GitHub issue 55)
                  'diag_log': False,              # the COMPANION_LOG=1 diagnosis, from the next start
                  'ext_diag': False,              # the meter counts link errors inside (F-1.15 on) and the report shows them
                  'offline_window': True}         # the window "meter is offline" after OFFLINE_AFTER (issue 23: Josh asked for off)
 UPDATE_CHECKS = ('connect', 'daily', 'never')
 THEMES = ('dark', 'light', 'system')
+DIGITS = ('lcd', 'plain', 'plain0')
 CSV_FORMATS = {'comma': (',', '.'), 'semicolon': (';', ',')}
 
 
@@ -2025,6 +2027,8 @@ class Companion:
         p['recordings_folder'] = self.folder
         if p['theme'] not in THEMES:                       # a hand-edited settings.json: the default, as the page would show it
             p['theme'] = PREF_DEFAULTS['theme']
+        if p['digits'] not in DIGITS:
+            p['digits'] = PREF_DEFAULTS['digits']
         p['offline_window'] = p['offline_window'] is not False   # only an explicit false switches the window off
         p['log_trigger'] = self.log_rule()[0]
         p['log_interval'], p['log_change'] = self.log_values()
@@ -2082,6 +2086,9 @@ class Companion:
         elif key == 'theme':
             if value not in THEMES:
                 raise ValueError('theme: one of %s' % ', '.join(THEMES))
+        elif key == 'digits':
+            if value not in DIGITS:
+                raise ValueError('digits: one of %s' % ', '.join(DIGITS))
         self.settings[key] = value
         save_settings(self.settings)
         if key == 'ext_diag' and self.link.state == 'connected' and self.mode == 'firmware':

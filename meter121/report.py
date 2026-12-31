@@ -251,7 +251,7 @@ def build(app, now=None):
     w('')
     w('[companion settings]')
     p = st.get('prefs') or {}
-    for k in ('update_check', 'clock_on_connect', 'csv_format', 'theme', 'diag_log', 'ext_diag', 'offline_window'):
+    for k in ('update_check', 'clock_on_connect', 'csv_format', 'theme', 'digits', 'diag_log', 'ext_diag', 'offline_window'):
         w('%-17s %s' % (k, p.get(k)))
     w('recordings folder %s' % ('custom' if app.settings.get('recordings_folder') or app.folder_forced else 'default'))
     w('')

@@ -2,6 +2,8 @@
 
 What each release brought, newest first. The release page of a version shows only its own paragraphs.
 
+New in 1.3.17: a new setting chooses how the reading is drawn: Settings > Appearance > Reading, with LCD (the meter's seven segments, the default), Plain (a font with even spacing, without the faint unlit segments) and Plain, slashed 0 (as Plain, with a slash through every digit 0, never the letter O of OFL or OPEN). It applies to the main reading and the sub display (GitHub issue 55).
+
 New in 1.3.16: the meter settings show "Range while logging" (fixed or autorange) and change it, for firmware F-1.56 or newer (GitHub issue 53; the meter's own page LrnG / LAuto after tr / Ch). With fixed, the default, a log keeps the range it starts on, as before; with autorange the meter keeps ranging while it logs and every logged reading keeps its own range. Older firmware does not report the setting, so the row is not shown there.
 
 New in 1.3.15: a Clock test button beside Save report on the METER page, for firmware F-1.55 or newer (GitHub issue 52). The meter times its clock chip for 60 seconds against its own crystal-trimmed clock and checks the chip's registers, while the program counts the chip's seconds against the computer's clock. A notice asks you to leave the meter and the program alone until the test is done (up to 3 minutes); a second notice gives the verdict (normal, slow, fast or stopped, and what else was found) and saves `121GW-clocktest-<date>_<time>.txt` in the recordings folder, anonymised like the report, to attach to a GitHub issue. Older firmware gets the message that the test needs F-1.55 or newer.
