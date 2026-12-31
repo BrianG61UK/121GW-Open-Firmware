@@ -721,13 +721,18 @@ continuity threshold and hysteresis (F-1.33), the battery type (F-1.34) and the 
 <li>keep the program's own settings (<b>SETTINGS</b> view, key <kbd>7</kbd>): the folders for recordings and for the card
 copy, the CSV format (decimal point with comma-separated values, or decimal comma with semicolons), the time server and
 whether the meter's clock is set after each connection, how often to look for new firmware (at each connection,
-daily or never), diagnostic logging, the extended diagnosis <a class="pg" href="#f-xdiag"></a>, and a reset of all
-these settings.</li>
+daily or never), diagnostic logging, the extended diagnosis <a class="pg" href="#f-xdiag"></a>, the colours (dark,
+light or as the computer), how the reading is drawn (<b>Reading</b>, below), and a reset of all these settings.</li>
 <li>only on an older meter whose BLE112 module runs the project's own module firmware: show and change the module
 (<b>MODULE</b> view, key <kbd>8</kbd>), see below.</li>
 </ul>
 <p>The keys <kbd>1</kbd> to <kbd>7</kbd> on the computer switch between the seven views, and <kbd>8</kbd> to the
 MODULE view when it is shown.</p>
+<p><b>Reading</b> (SETTINGS view, Appearance; Companion 1.3.17, Android app 1.2.12): the reading and the small display
+are drawn as the meter's LCD (the default), in a plain font with every character in a cell of the same width
+(<b>Plain</b>), or in that font with a slash through every digit 0 (<b>Plain, slashed 0</b>; the letter O of
+<span class="lcd">OFL</span> or <span class="lcd">OPEn</span> keeps its shape).</p>
+<figure class="app"><img src="../img/companion_reading.png" alt="The reading 0.8020 V as LCD, Plain and Plain with a slashed zero"><figcaption>The same reading in the three styles.</figcaption></figure>
 <h3 id="f-module">The MODULE view (our module firmware)</h3>
 <p class="where"><b>Where:</b> Companion 1.3.13 (iPhone app 1.3.6, Android app 1.2.7), MODULE view · older meter with
 the BLE112 running our module firmware</p>

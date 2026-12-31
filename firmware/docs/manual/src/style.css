@@ -60,6 +60,7 @@ figcaption { font-size: 9.5pt; color: var(--dim); margin-top: 1.5mm; }
 .pair figure { flex: 1; margin: 2mm 0; }
 .pair figure img { width: auto; max-width: 72mm; max-height: 80mm; }
 figure.small img[src*="dial_"] { width: auto; max-height: 80mm; }   /* full front panel (tall) */
+figure.app img { aspect-ratio: auto; object-fit: contain; width: 100%; }   /* an app picture: not a display crop */
 
 /* a setup page entry: picture left, facts right */
 .page-entry { display: flex; gap: 7mm; align-items: flex-start; border-top: 1px solid var(--rule); padding: 3.5mm 0;
