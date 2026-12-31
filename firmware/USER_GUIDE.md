@@ -347,6 +347,11 @@ The card update (HOLD + MEM at power-on, SETUP) keeps working with the two-part 
   or PEAK to switch, hold SETUP to save; a short SETUP leaves without saving.
 - **Low-battery warning:** the battery symbol comes below 4.1 V with alkaline cells (as the original) and below 4.7 V with
   NiMH cells. Writing settings to the meter stays refused below 4.1 V for both types.
+- **Why NiMH warns higher:** NiMH cells are 1.2 V and alkaline 1.5 V nominal, yet the NiMH limit is the higher one. NiMH
+  cells stay near 1.2 V for most of their charge and then drop quickly, so the warning comes at 1.18 V per cell (4.7 V),
+  just before that drop, to keep them from being run down too far (GitHub issue 36). Alkaline cells fall slowly from
+  1.5 V and still hold charge below 1.2 V (their capacity is rated down to 0.8 V per cell), so they warn at 1.03 V per
+  cell (4.1 V), as the original firmware did.
 - **At power-on:** when the start-up window (about 2 s with the version on the display) is over, the sub display shows the
   battery voltage for 2 s, for example `4.95` with the V sign, in the function you switched on in. Any key press, a turn
   of the dial or a message ends it. It is not shown in the VA functions (their small display switches between V and A),

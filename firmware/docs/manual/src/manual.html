@@ -474,7 +474,11 @@ to ±10 %), hold SETUP to save.</p>
 <p><b>Battery type</b>: the next page shows <span class="lcd">bAtAL</span> (alkaline, the default) or
 <span class="lcd">bAtnH</span> (rechargeable NiMH). Hold SETUP, REL or PEAK to switch, hold SETUP to save. The
 low-battery symbol, the logging stop (<span class="lcd">LoBAt</span>) and the low-battery flag sent over Bluetooth come
-at 4.1 V with alkaline cells and at 4.7 V with NiMH, before the weakest of the four cells is run empty. Settings can be
+at 4.1 V with alkaline cells and at 4.7 V with NiMH, before the weakest of the four cells is run empty. The NiMH limit is
+higher although NiMH cells are 1.2 V and alkaline 1.5 V nominal: NiMH cells stay near 1.2 V for most of their charge and
+then drop quickly, so the warning comes at 1.18 V per cell, just before that drop, to keep them from being run down too
+far; alkaline cells fall slowly from 1.5 V and still hold charge below 1.2 V, so they warn at 1.03 V per cell, as the
+original firmware did. Settings can be
 saved down to 4.1 V with either type.</p>
 <p>With low batteries the meter gives a double beep when it is switched on (silent with the buzzer off).</p>
 </div><div class="pics"><figure><img src="../img/setup_01_BAT6_0_edit.png" alt=""><figcaption>Adjusting the battery reading.</figcaption></figure>
