@@ -2,7 +2,9 @@
 
 What each release brought, newest first. The release page of a version shows only its own paragraphs.
 
-New in 1.3.17: a new setting chooses how the reading is drawn: Settings > Appearance > Reading, with LCD (the meter's seven segments, the default), Plain (a font with even spacing, without the faint unlit segments) and Plain, slashed 0 (as Plain, with a slash through every digit 0, never the letter O of OFL or OPEN). It applies to the main reading and the sub display (GitHub issue 55).
+New in 1.3.18: in the styles Plain and "Plain, slashed 0" the colon of the meter's clock stands upright like the digits (in 1.3.17 it leaned as in the LCD style).
+
+New in 1.3.17: a new setting chooses how the reading is drawn: Settings > Appearance > Reading, with LCD (the meter's seven segments, the default), Plain (a font with even spacing, without the faint unlit segments) and Plain, slashed 0 (as Plain, with a slash through every digit 0, never the letter O of OFL or OPEN). It applies to the main reading and the sub display (GitHub issue 55). A change of the colours (dark, light, as the computer) no longer flips back until the meter's next reading.
 
 New in 1.3.16: the meter settings show "Range while logging" (fixed or autorange) and change it, for firmware F-1.56 or newer (GitHub issue 53; the meter's own page LrnG / LAuto after tr / Ch). With fixed, the default, a log keeps the range it starts on, as before; with autorange the meter keeps ranging while it logs and every logged reading keeps its own range. Older firmware does not report the setting, so the row is not shown there.
 

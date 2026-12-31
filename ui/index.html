@@ -880,7 +880,7 @@ function plainDraw(svg, cells, sign, neg, slashed) {     // the cells of lcdDraw
       chars.push(cell.c);
     }
     if (cell.dp) s += `<rect x="${x + 58}" y="90" width="9" height="9" class="on"/>`;
-    if (cell.col) s += `<rect x="${x + 62}" y="28" width="8" height="8" class="on"/><rect x="${x + 60}" y="64" width="8" height="8" class="on"/>`;
+    if (cell.col) s += `<rect x="${x + 61}" y="28" width="8" height="8" class="on"/><rect x="${x + 61}" y="64" width="8" height="8" class="on"/>`;   // upright, as the plain digits
   });
   const w = sx + cells.length * pitch;                   // the slashed zero (52 wide) stays inside its cell (56)
   svg.setAttribute('viewBox', `-2 -2 ${w} ${H}`); svg.style.aspectRatio = w + ' / ' + H;
