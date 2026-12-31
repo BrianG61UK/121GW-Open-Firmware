@@ -22,7 +22,7 @@ A program for Windows, macOS and Linux that connects to the meter over Bluetooth
 
 <p align="center"><img src="https://github.com/zombu4/121GW-Open-Firmware/raw/companion/docs/companion_live.gif" alt="LIVE page: the meter's reading on its seven-segment display with the symbols and bargraph, statistics and trend; HOLD pressed from the computer" width="760"></p>
 
-The reading can be drawn three ways (Settings > Appearance > Reading, companion 1.3.17, Android app 1.2.12): as the meter's LCD (the default), in a plain font with even spacing, or in that font with a slashed zero.
+The reading can be drawn three ways (setting Reading: companion 1.3.17 under Settings > Appearance, iPhone app 1.3.10 and Android app 1.2.12 under Settings > Colours): as the meter's LCD (the default), in a plain font with even spacing, or in that font with a slashed zero.
 
 <p align="center"><img src="https://github.com/zombu4/121GW-Open-Firmware/raw/companion/docs/companion_reading.png" alt="The reading 0.8020 V drawn three ways: LCD (default), Plain, and Plain with a slashed zero" width="760"></p>
 
