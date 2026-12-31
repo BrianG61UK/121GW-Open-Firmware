@@ -11,6 +11,8 @@ issue 45): use the unsigned build from [121gw-companion-old-intel-mac](https://g
 
 <p align="center"><img src="docs/companion_live.gif" alt="LIVE page: the meter's reading on its seven-segment display with the symbols and bargraph, statistics and trend; HOLD pressed from the computer" width="760"></p>
 
+<p align="center"><img src="docs/companion_reading.png" alt="The setting Reading: the reading 0.8020 V as LCD (default), Plain, and Plain with a slashed zero" width="760"></p>
+
 | **Scope view** | **Recording** |
 |---|---|
 | <img src="docs/companion_scope.gif" alt="SCOPE view: the trend on a scope grid with time base and cursors" width="420"> | <img src="docs/companion_record.gif" alt="RECORD starts a CSV recording; the LOG view lists the recordings" width="420"> |
